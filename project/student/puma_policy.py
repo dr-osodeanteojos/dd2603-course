@@ -40,6 +40,53 @@ imitation_window_size: int = 15  # imitation window size
 stabilization_window_size: int = 2  # stability window size
 triplet_margin: float = 1e-8  # triplet loss margin
 
+""" Data """
+POSE = "left.ee.pose"
+VELOCITY = "left.commands.arm.ee.velocity"
+
+
+def course_data(window_size):
+    """
+    What PUMA needs from the training demos (instead of PUMA's data_preprocessing), made with the course's own
+    preprocessing, as train_from_config does: the demos cut into windows, the goal, and the normalisation's scales.
+    """
+    from rbylearn.project import load_project
+    from rbylearn.learning.data import load_dataset
+    from rbylearn.learning.training import demo_split, vision_steps_for
+    from rbylearn.preprocessing import Pipeline
+    from rbylearn.preprocessing.steps import Normalize
+
+    # Same steps, demos and training/validation split as train_from_config
+    config = load_project()
+    steps = vision_steps_for(config["preprocessing"]["steps"], config["policy"]["input_features"])
+    episodes = load_dataset(config["dataset"], features=config.get("dataset_features"))
+    sources = [e["meta"].get("source_demo", i) for i, e in enumerate(episodes)]
+    split = demo_split(sources, config["preprocessing"], config.get("training", {}).get("seed", 0), config["dataset"])
+    pipeline = Pipeline.from_config(steps)
+    train = pipeline.process_dataset([episodes[i] for i in split["training"]], fit=True)
+
+    # The scales of the fitted normalisations: position (min-max) and velocity (max-abs)
+    scales = {f: s.scale[f] for s in pipeline.steps if isinstance(s, Normalize) for f in s.scale}
+
+    # Each demo without the noisy copies corrective_noise appended (where the timestamps jump back)
+    demos = []
+    for e in train:
+        jumps = np.flatnonzero(np.diff(e[POSE + ".timestamps"]) < 0)
+        demos.append(e[POSE][:jumps[0] + 1] if len(jumps) else e[POSE])
+
+    # Goal: mean of the last poses (quaternion_sign made qw >= 0, so the quaternions can be averaged)
+    goal = np.mean([d[-1] for d in demos], axis=0)
+    goal[3:] /= np.linalg.norm(goal[3:])
+
+    # Windows: every demo padded with its last pose to the same length, then one window per start index
+    length = max(len(d) for d in demos)
+    padded = [np.concatenate([d, np.repeat(d[-1:], length + window_size - 1 - len(d), axis=0)]) for d in demos]
+    windows = np.stack([np.stack([p[k:k + window_size].T for k in range(length)]) for p in padded])  # (demos, starts, 7, window)
+
+    return {"demonstrations_train": windows.astype(np.float32), "goal": goal.astype(np.float32),
+            "pos_scale": scales[POSE][:3].astype(np.float32), "vel_scale": scales[VELOCITY].astype(np.float32),
+            "dt": config["policy"]["dt"]}
+
 
 class MyPolicy(nn.Module):
     def __init__(self, input_dim: int, output_dim: int, features=None):
@@ -111,6 +158,15 @@ class MyPolicy(nn.Module):
         self.decoder2_dx = torch.nn.Linear(neurons_hidden_layers, neurons_hidden_layers)
         self.norm_de_dx2 = torch.nn.LayerNorm(neurons_hidden_layers)
         self.decoder3_dx = torch.nn.Linear(neurons_hidden_layers, n_output)
+
+        # Data: filled from the demos at the first loss() call (training only). The goal and the scales are buffers,
+        # saved with the weights, so a loaded policy has them without the dataset; the demo windows are not saved.
+        self.register_buffer("goal", torch.zeros(self.dim_state))
+        self.register_buffer("pos_scale", torch.ones(3))
+        self.register_buffer("vel_scale", torch.ones(6))
+        self.register_buffer("dt", torch.tensor(0.05))
+        self.demonstrations_train = None
+        self.n_demonstrations = 0
 
         # Train on the GPU if there is one; every tensor below follows self.device
         self.to("cuda" if torch.cuda.is_available() else "cpu")
@@ -314,6 +370,14 @@ class MyPolicy(nn.Module):
 
         Samples data and computes PUMA's losses (PUMA's train_step and compute_loss)
         """
+        # First call: the demos, the goal and the scales
+        if self.demonstrations_train is None:
+            data = course_data(self.imitation_window_size)
+            self.demonstrations_train = data["demonstrations_train"]
+            self.n_demonstrations = len(self.demonstrations_train)
+            for name in ("goal", "pos_scale", "vel_scale", "dt"):
+                getattr(self, name).copy_(torch.as_tensor(data[name]))
+
         # Sample from space
         state_sample_gen = self.space_sample()
 

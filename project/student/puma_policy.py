@@ -1,0 +1,371 @@
+"""
+Your policy. Fill in the TODOs, then train it by setting in student/project.yaml:
+
+    policy:
+      type: student/my_policy.py:MyPolicy
+      # any other setting here (e.g. hidden: [256, 256]) is passed to __init__ below
+
+and running `python scripts/train.py`. The run, evaluation and report scripts then use it like any other
+policy. student/example_policy.py is a complete (simple) one to compare with, and the guide's
+"Your policy's interface" section lists every input and output feature.
+"""
+import numpy as np
+import torch
+import torch.nn.functional as F
+from torch import nn
+
+from rbylearn.learning.policies import feature_slices
+from puma.agent.utils.ranking_losses import TripletLoss, TripletAngleLoss, TripletAngleLossSquared
+
+# Parameter Defintion for R3S3
+""" General parameters """
+manifold_dimensions: int = 6  # dimensionality of the data manifold
+ambient_space_dimension: int = 7  # dimensionality of the ambient space
+saturate_out_of_boundaries_transitions: bool = True  # True to enforce positively invariant set
+space_type: str = 'euclidean_sphere'  # data manifold shape
+
+""" Neural Network """
+latent_space_dim: int = 300  # dimensionality latent space
+neurons_hidden_layers: int = 300  # number of neurons per layer
+batch_size: int = 300  # sampling batch size
+learning_rate: float = 0.0001  # AdamW learning rate (set by training: lr in project.yaml)
+weight_decay: float = 0.0000  # AdamW weight decay (set by training: weight_decay in project.yaml)
+
+""" Contrastive Imitation """
+triplet_type: str = 'spherical'  # distance metric used in triplet loss
+imitation_loss_weight: float = 1  # imitation loss weight
+stabilization_loss_weight: float = 1  # stability loss weight
+boundary_loss_weight: float = 0.001  # boundary loss weight
+imitation_window_size: int = 15  # imitation window size
+stabilization_window_size: int = 2  # stability window size
+triplet_margin: float = 1e-8  # triplet loss margin
+
+
+class MyPolicy(nn.Module):
+    def __init__(self, input_dim: int, output_dim: int, features=None):
+        """
+        Description
+        -----------
+        Build your networks here.
+
+        Parameters
+        ----------
+        input_dim : int
+            The size of the input vector x (the input_features of student/project.yaml, side by side).
+        output_dim : int
+            The size of the output vector y (chunk_size actions, each the output_features side by side).
+        features : dict, optional
+            Where each feature sits in x and y, e.g.
+            {"inputs": {"left.ee.pose": [7], "container.embedding": [6]},  # [1027] with embedding_dim: null
+             "outputs": {"left.commands.arm.ee.velocity": [6]}, "chunk_size": 1}.
+            feature_slices(features)["left.ee.pose"] is that feature's slice of x, so
+            x[..., s][..., 3:7] is the hand's unit quaternion.
+        """
+        super().__init__()
+        self.slices = feature_slices(features) if features else {}
+
+        # Settings used by the losses (PUMA's StableImitation.__init__ reads them from its params)
+        self.dim_manifold = manifold_dimensions
+        self.dim_ambient_space = ambient_space_dimension
+        self.dim_state = ambient_space_dimension  # first order: the state is the pose
+        self.space_type = space_type
+        self.batch_size = batch_size
+        self.imitation_window_size = imitation_window_size
+        self.generalization_window_size = stabilization_window_size
+        self.imitation_loss_weight = imitation_loss_weight
+        self.stabilization_loss_weight = stabilization_loss_weight
+        self.boundary_loss_weight = boundary_loss_weight
+
+        # Losses
+        self.mse_loss = torch.nn.MSELoss()
+        if triplet_type == 'euclidean':
+            self.triplet_loss = TripletLoss(margin=triplet_margin)
+        elif triplet_type == 'spherical':
+            self.triplet_loss = TripletAngleLoss(margin=triplet_margin)
+        elif triplet_type == 'spherical squared':
+            self.triplet_loss = TripletAngleLossSquared(margin=triplet_margin)
+        else:
+            raise ValueError('triplet type not valid, options: euclidean, spherical.')
+
+        # Initialize Network parameters (single motion, first order: no primitive codes, one goal)
+        self.n_input = input_dim
+        n_output = output_dim
+        self.latent_space_dim = latent_space_dim
+
+        # Select activation function
+        self.activation = torch.nn.GELU()
+
+        # Initialize encoder layers: psi
+        self.encoder1 = torch.nn.Linear(self.n_input, neurons_hidden_layers)
+        self.norm_e_1 = torch.nn.LayerNorm(neurons_hidden_layers)
+        self.encoder2 = torch.nn.Linear(neurons_hidden_layers, neurons_hidden_layers)
+        self.norm_e_2 = torch.nn.LayerNorm(neurons_hidden_layers)
+        self.encoder3 = torch.nn.Linear(neurons_hidden_layers, latent_space_dim)  # PUMA: neurons_hidden_layers (only works when both are equal)
+
+        # Initialize normalization latent space before feeding it to phi
+        self.norm_de_dx0 = torch.nn.LayerNorm(latent_space_dim)
+
+        # Initialize dynamical system decoder layers: phi
+        self.decoder1_dx = torch.nn.Linear(latent_space_dim, neurons_hidden_layers)
+        self.norm_de_dx1 = torch.nn.LayerNorm(neurons_hidden_layers)
+        self.decoder2_dx = torch.nn.Linear(neurons_hidden_layers, neurons_hidden_layers)
+        self.norm_de_dx2 = torch.nn.LayerNorm(neurons_hidden_layers)
+        self.decoder3_dx = torch.nn.Linear(neurons_hidden_layers, n_output)
+
+        # Train on the GPU if there is one; every tensor below follows self.device
+        self.to("cuda" if torch.cuda.is_available() else "cpu")
+
+    @property
+    def device(self) -> torch.device:
+        """Where the weights are (the GPU while training, if there is one)."""
+        return self.encoder1.weight.device
+
+    def update_goal_latent_space(self):
+        """
+        Maps task space goal to latent space goal
+        """
+        return self.encoder(self.goal[None])   # (1, latent_dim)
+
+    def encoder(self, x_t):
+        """
+        Maps task space state to latent space state (psi)
+        """
+        # Encoder layer 1
+        e_1 = self.activation(self.norm_e_1(self.encoder1(x_t.to(self.device))))
+
+        # Encoder layer 2
+        e_2 = self.activation(self.norm_e_2(self.encoder2(e_1)))
+
+        # Encoder layer 3
+        e_3 = self.activation(self.encoder3(e_2))
+        return e_3
+
+    def decoder_dx(self, y_t):
+        """
+        Maps latent space state to task space derivative (phi)
+        """
+        # Normalize y_t
+        y_t_norm = self.norm_de_dx0(y_t)
+
+        # Decoder dx layer 1
+        de_1 = self.activation(self.norm_de_dx1(self.decoder1_dx(y_t_norm)))
+
+        # Decoder dx layer 2
+        de_2 = self.activation(self.norm_de_dx2(self.decoder2_dx(de_1)))
+
+        # Decoder dx layer 3
+        de_3 = self.decoder3_dx(de_2)
+        return de_3
+
+    def imitation_loss(self, state_sample):
+        """
+        Imitation learning loss
+        """
+        # Create dynamical system
+        dynamical_system = self.init_dynamical_system(initial_states=state_sample[:, :, 0])
+
+        # Compute imitation error for transition window
+        imitation_error_accumulated = 0
+
+        for i in range(self.imitation_window_size - 1):
+            # Compute transition
+            x_t_d = dynamical_system.transition()['desired state']
+
+            # Compute and accumulate error
+            imitation_error_accumulated += self.mse_loss(x_t_d[:, :self.dim_manifold], state_sample[:, :self.dim_manifold, i + 1].to(self.device))
+
+        imitation_error_accumulated = imitation_error_accumulated / (self.imitation_window_size - 1)
+
+        return imitation_error_accumulated * self.imitation_loss_weight
+
+    def triplet_stability_loss(self, state_sample):
+        """
+        Triplet stability loss
+        """
+        # Create dynamical systems
+        dynamical_system_task = self.init_dynamical_system(initial_states=state_sample)
+
+        # Latent goal, computed with the current weights (one goal: the same anchor for every sample)
+        y_goal = self.update_goal_latent_space().expand(state_sample.shape[0], -1)
+
+        # Compute cost over trajectory
+        triplet_stability_cost = 0
+
+        for i in range(self.generalization_window_size):
+            # Do transition
+            y_t_task_prev = dynamical_system_task.y_t
+            y_t_task = dynamical_system_task.transition()['latent state']
+
+            if i > 0:  # we need at least one iteration to have a previous point to push the current one away from
+                # Transition matching cost
+                triplet_stability_cost += self.triplet_loss(y_goal, y_t_task, y_t_task_prev)
+
+        triplet_stability_cost = triplet_stability_cost / (self.generalization_window_size - 1)
+
+        return triplet_stability_cost * self.stabilization_loss_weight
+
+    def boundary_constrain_loss(self, state_sample):
+        # Force states to start at the boundary
+        selected_axis = torch.randint(low=0, high=self.dim_state, size=[self.batch_size])
+        selected_limit = torch.randint(low=0, high=2, size=[self.batch_size])
+        limit_options = torch.FloatTensor([-1, 1])
+        limits = limit_options[selected_limit]
+        replaced_samples = torch.arange(start=0, end=self.batch_size)
+        state_sample[replaced_samples, selected_axis] = limits.to(self.device)
+
+        # Create dynamical systems
+        # (PUMA switches off 'saturate transition' here; it only acts in euclidean spaces, not in euclidean_sphere)
+        dynamical_system = self.init_dynamical_system(initial_states=state_sample)
+
+        # Do one transition at the boundary and get velocity
+        transition_info = dynamical_system.transition()
+        x_t_d = transition_info['desired state']
+        dx_t_d = transition_info['desired velocity']
+
+        # Iterate through every dimension
+        epsilon = 5e-2
+        loss = 0
+        if self.space_type == 'sphere':
+            return 0
+        elif self.space_type == 'euclidean_sphere':
+            states_boundary = 3
+        else:
+            states_boundary = self.dim_ambient_space
+
+        for i in range(states_boundary):
+            distance_upper = torch.abs(x_t_d[:, i] - 1)
+            distance_lower = torch.abs(x_t_d[:, i] + 1)
+
+            # Get velocities for points in the boundary
+            dx_axis_upper = dx_t_d[distance_upper < epsilon]
+            dx_axis_lower = dx_t_d[distance_lower < epsilon]
+
+            # Compute normal vectors for lower and upper limits
+            normal_upper = torch.zeros(dx_axis_upper.shape, device=self.device)
+            normal_upper[:, i] = 1
+            normal_lower = torch.zeros(dx_axis_lower.shape, device=self.device)
+            normal_lower[:, i] = -1
+
+            # Compute dot product between boundary velocities and normal vectors
+            dot_product_upper = torch.bmm(dx_axis_upper.view(-1, 1, self.dim_ambient_space),
+                                          normal_upper.view(-1, self.dim_ambient_space, 1)).reshape(-1)
+
+            dot_product_lower = torch.bmm(dx_axis_lower.view(-1, 1, self.dim_ambient_space),
+                                          normal_lower.view(-1, self.dim_ambient_space, 1)).reshape(-1)
+
+            # Concat with zero in case no points sampled in boundaries, to avoid nans
+            dot_product_upper = torch.cat([dot_product_upper, torch.zeros(1, device=self.device)])
+            dot_product_lower = torch.cat([dot_product_lower, torch.zeros(1, device=self.device)])
+
+            # Compute losses
+            loss += F.relu(dot_product_upper).mean()
+            loss += F.relu(dot_product_lower).mean()
+
+        loss = loss / (2 * self.dim_ambient_space)
+
+        return loss * self.boundary_loss_weight
+
+    def demo_sample(self):
+        """
+        Samples a batch of windows from the demonstrations
+        """
+        # Select demonstrations randomly
+        selected_demos = np.random.choice(range(self.n_demonstrations), self.batch_size)
+
+        # Get random points inside trajectories
+        i_samples = []
+        for i in range(self.n_demonstrations):
+            selected_demo_batch_size = sum(selected_demos == i)
+            demonstration_length = self.demonstrations_train.shape[1]
+            i_samples = i_samples + list(np.random.randint(0, demonstration_length, selected_demo_batch_size, dtype=int))
+
+        # Get sampled windows from training data: (batch, state dim, window); first order, so the state is the pose
+        state_sample = torch.FloatTensor(self.demonstrations_train[selected_demos, i_samples]).to(self.device)
+
+        return state_sample
+
+    def space_sample(self):
+        """
+        Samples a batch of states from the state space
+        """
+        with torch.no_grad():
+            # Sample state
+            state_sample_gen = torch.empty(self.batch_size, self.dim_state, device=self.device).uniform_(-1, 1)
+
+        return state_sample_gen
+
+    def loss(self, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+        """
+        Description
+        -----------
+        The loss of a training batch, which training minimizes.
+
+        Parameters
+        ----------
+        x : torch.Tensor
+            The inputs, of shape (B, input_dim).
+        y : torch.Tensor
+            The demonstrated outputs, of shape (B, output_dim).
+
+        Returns
+        -------
+        torch.Tensor
+            The loss, a scalar.
+
+        Samples data and computes PUMA's losses (PUMA's train_step and compute_loss)
+        """
+        # Sample from space
+        state_sample_gen = self.space_sample()
+
+        # Sample from trajectory
+        state_sample_IL = self.demo_sample()
+
+        # Computes loss
+        loss_list = []  # list of losses
+        losses_names = []
+
+        # Learning from demonstrations outer loop
+        if self.imitation_loss_weight != 0:
+            imitation_cost = self.imitation_loss(state_sample_IL)
+            loss_list.append(imitation_cost)
+            losses_names.append('Imitation')
+
+        # Triplet stability loss
+        if self.stabilization_loss_weight != 0:
+            triplet_stability_cost = self.triplet_stability_loss(state_sample_gen)
+            loss_list.append(triplet_stability_cost)
+            losses_names.append('Stability')
+
+        # Boundary loss
+        if self.boundary_loss_weight != 0:
+            state_sample_gen_bound = torch.clone(state_sample_gen)
+            boundary_cost = self.boundary_constrain_loss(state_sample_gen_bound)
+            loss_list.append(boundary_cost)
+            losses_names.append('Boundary')
+
+        # Sum losses
+        loss = 0
+        for i in range(len(loss_list)):
+            loss += loss_list[i]
+
+        return loss  # the course's trainer needs a scalar (PUMA also returned loss_list and losses_names)
+
+    @torch.no_grad()
+    def predict(self, x: np.ndarray) -> np.ndarray:
+        """
+        Description
+        -----------
+        The output for one input, on the robot (every dt seconds).
+
+        Parameters
+        ----------
+        x : np.ndarray
+            One input vector, of shape (input_dim,).
+
+        Returns
+        -------
+        np.ndarray
+            The output vector, of shape (output_dim,).
+        """
+        # TODO: your method's way to produce an action (e.g. integrate the learned flow, or denoise)
+        raise NotImplementedError("MyPolicy.predict")

@@ -14,16 +14,16 @@
 # =====================================================================================================
 
 # 0. Choose dataset
-dataset: datasets/insertion_container # options: datasets/insertion_container, datasets/insertion_fixed_container_pose, datasets/insertion_container_with_obstacle
+dataset: datasets/insertion_fixed_container_pose # options: datasets/insertion_container, datasets/insertion_fixed_container_pose, datasets/insertion_container_with_obstacle
 
 # 1. Your policy: what it is, what it sees, what it does
-policy_name: my_first_policy # its runs are saved in policies/<policy_name>/
+policy_name: policy_baseline_2 # its runs are saved in policies/<policy_name>/
 
 policy:
   type: student/example_policy.py:ExamplePolicy  # YOURS: student/my_policy.py:MyPolicy
   hidden: [64, 64]
   embedding_noise: 0.1 # training only: noise added to the (normalised) vision embeddings
-  input_features: [left.ee.pose, container.embedding]
+  input_features: [left.ee.pose]
   embedding_dim: 3 # the vision encoder's output reduced to its first 3 principal components (PCA), or null for all (1024) of it
   output_features: [left.commands.arm.ee.velocity, left.commands.gripper]
   chunk_size: 1 # how many actions the policy predicts at once (action chunking)
@@ -41,9 +41,12 @@ training:
 
 # 3. Running a trained policy (python scripts/run_policy.py)
 run:
-  checkpoint: policies/pretrained/insertion_container.pt   # YOURS: policies/{policy_name}/checkpoints/best.pt
+  checkpoint: policies/policy_baseline_2/checkpoints/best.pt   # YOURS: policies/{policy_name}/checkpoints/best.pt
 
 # 4. Scoring a trained policy in the simulator (python scripts/evaluate_insertion_sim.py)
 evaluate:
-  checkpoint: policies/pretrained/insertion_container.pt   # YOURS: policies/{policy_name}/checkpoints/best.pt
+  checkpoint: policies/policy_baseline_2/checkpoints/best.pt   # YOURS: policies/{policy_name}/checkpoints/best.pt
   demos: validation # "validation", "all", or a list such as [24, 27]
+
+report: 
+  folders: [datasets/insertion_fixed_container_pose, logs/PolicyController]

@@ -88,6 +88,106 @@ def course_data(window_size):
             "dt": config["policy"]["dt"]}
 
 
+""" Dynamical system operations (PUMA's agent/utils/dynamical_system_operations.py, for R3 x S3 with [v, w]) """
+
+
+def project_to_manifold(x):
+    """Unit quaternion with qw >= 0 (as the course's quaternion_sign step makes them) in the pose's last 4 numbers"""
+    q = x[:, 3:7] / x[:, 3:7].norm(dim=1, keepdim=True)
+    q = q * torch.where(q[:, :1] < 0, -1.0, 1.0)
+    return torch.cat([x[:, :3], q], dim=1)
+
+
+def quaternion_product(a, b):
+    """Hamilton product a * b of (batch, 4) quaternions [w, x, y, z]"""
+    aw, av, bw, bv = a[:, :1], a[:, 1:], b[:, :1], b[:, 1:]
+    return torch.cat([aw * bw - (av * bv).sum(1, keepdim=True), aw * bv + bw * av + torch.cross(av, bv, dim=1)], dim=1)
+
+
+def exp_map_sphere(p, v):
+    """
+    Sphere's exponential map at p of the tangent vector v (PUMA's, safe for v = 0: sin|v| / |v| -> 1)
+    """
+    v_norm = v.norm(dim=1, keepdim=True)
+    return torch.cos(v_norm) * p + torch.sinc(v_norm / torch.pi) * v  # torch.sinc(x) = sin(pi x) / (pi x)
+
+
+class DynamicalSystem():
+    """
+    Dynamical System that uses Neural Network trained with PUMA (first order, R3 x S3: state = normalised pose,
+    output = the course's normalised [v, w])
+    """
+    def __init__(self, x_init, model, delta_t, pos_scale, vel_scale):
+        # Initialize NN model
+        self.model = model
+
+        # Initialize parameters
+        self.delta_t = delta_t  # s, the course's time step
+        self.pos_scale = pos_scale  # m per normalised position unit (min-max normalisation)
+        self.vel_scale = vel_scale  # m/s and rad/s per normalised output unit (max-abs normalisation)
+
+        # Project state to valid manifold
+        x_init = project_to_manifold(x_init)
+
+        # Init dynamical system state
+        self.x_t_d = x_init
+        self.y_t = self.model.encoder(x_init)
+
+    def map_to_derivative(self, y_t):
+        """
+        Maps latent state to task state derivative
+        """
+        # Get desired velocity (phi): the course's normalised [v, w]
+        dx_t_d_normalized = self.model.decoder_dx(y_t)
+
+        # Denormalize velocity: v in m/s, w in rad/s (base frame)
+        return dx_t_d_normalized * self.vel_scale
+
+    def integrate_1st_order(self, x_t, vel_t_d):
+        """
+        Integrates the velocity over one time step (no saturation: PUMA only saturates euclidean spaces)
+        """
+        # Integrate euclidean: the position is normalised, so m become normalised units through pos_scale
+        vel_t_d_trans = vel_t_d[:, :3] / self.pos_scale  # normalised units per s
+        x_t_d_trans = x_t[:, :3] + vel_t_d_trans * self.delta_t
+
+        # Integrate non-euclidean: the rotation w dt applied in the base frame, R_next = exp(w dt) R (as the course's
+        # pose_to_velocity and frame_to_command), i.e. q_next = exp map at q of the tangent vector 1/2 (0, w dt) * q
+        q_t = x_t[:, 3:7]
+        w_dt = vel_t_d[:, 3:6] * self.delta_t
+        tangent = 0.5 * quaternion_product(torch.cat([torch.zeros_like(w_dt[:, :1]), w_dt], dim=1), q_t)
+        x_t_d_rot = exp_map_sphere(q_t, tangent)
+
+        # Put together (and back to qw >= 0, as the policy sees it at the next step)
+        x_t_d = project_to_manifold(torch.cat([x_t_d_trans, x_t_d_rot], dim=1))
+        vel_t_d = torch.cat([vel_t_d_trans, vel_t_d[:, 3:6]], dim=1)
+        return x_t_d, vel_t_d
+
+    def transition(self, x_t=None):
+        """
+        Computes dynamical system one-step transition
+        """
+        # If no state provided, assume perfect transition from previous desired state
+        if x_t is None:
+            x_t = self.x_t_d
+
+        # Map task state to latent state (psi)
+        self.y_t = self.model.encoder(x_t)
+
+        # Map latent state to task state derivative (phi)
+        dx_t_d = self.map_to_derivative(self.y_t)
+
+        # Integrate derivative
+        self.x_t_d, vel_t_d = self.integrate_1st_order(x_t, dx_t_d)
+
+        # Collect transition info
+        transition_info = {'desired state': self.x_t_d,
+                           'desired velocity': vel_t_d,
+                           'latent state': self.y_t}
+
+        return transition_info
+
+
 class MyPolicy(nn.Module):
     def __init__(self, input_dim: int, output_dim: int, features=None):
         """
@@ -213,6 +313,13 @@ class MyPolicy(nn.Module):
         de_3 = self.decoder3_dx(de_2)
         return de_3
 
+    def init_dynamical_system(self, initial_states):
+        """
+        Creates dynamical system using the parameters/variables of the learning policy
+        """
+        return DynamicalSystem(x_init=initial_states.to(self.device), model=self, delta_t=self.dt,
+                               pos_scale=self.pos_scale, vel_scale=self.vel_scale)
+
     def imitation_loss(self, state_sample):
         """
         Imitation learning loss
@@ -303,11 +410,13 @@ class MyPolicy(nn.Module):
             normal_lower[:, i] = -1
 
             # Compute dot product between boundary velocities and normal vectors
-            dot_product_upper = torch.bmm(dx_axis_upper.view(-1, 1, self.dim_ambient_space),
-                                          normal_upper.view(-1, self.dim_ambient_space, 1)).reshape(-1)
+            # (the velocity is [v, w], 6 numbers, not the 7 of the state: only its position part meets a boundary)
+            dim_velocity = dx_t_d.shape[1]
+            dot_product_upper = torch.bmm(dx_axis_upper.view(-1, 1, dim_velocity),
+                                          normal_upper.view(-1, dim_velocity, 1)).reshape(-1)
 
-            dot_product_lower = torch.bmm(dx_axis_lower.view(-1, 1, self.dim_ambient_space),
-                                          normal_lower.view(-1, self.dim_ambient_space, 1)).reshape(-1)
+            dot_product_lower = torch.bmm(dx_axis_lower.view(-1, 1, dim_velocity),
+                                          normal_lower.view(-1, dim_velocity, 1)).reshape(-1)
 
             # Concat with zero in case no points sampled in boundaries, to avoid nans
             dot_product_upper = torch.cat([dot_product_upper, torch.zeros(1, device=self.device)])

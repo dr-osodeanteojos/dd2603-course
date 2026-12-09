@@ -48,7 +48,11 @@ def write_start_dataset(folder: Path, source: Path, episodes: list, starts: list
         shutil.rmtree(folder)
     folder.mkdir(parents=True)
     config = json.loads((source / "dataset_config.json").read_text())
-    config["features"] = {feature: config["features"][feature]}  # only the hand's pose: no joints, so the robot moves there
+    with_joints = all("left_arm_q" in s for s in starts)
+    joints = {"torso.joints.position": "torso_q", "right.arm.joints.position": "right_arm_q", "left.arm.joints.position": "left_arm_q"}
+    # Only the hand's pose: without joints the robot moves there (Cartesian control); with them (--reachable) the
+    # simulator puts the robot there at once
+    config["features"] = {f: config["features"][f] for f in [feature] + (list(joints) if with_joints else [])}
     (folder / "dataset_config.json").write_text(json.dumps(config, indent=2))
     source_folders = episode_folders(source)
     for i, s in enumerate(starts):
@@ -59,6 +63,13 @@ def write_start_dataset(folder: Path, source: Path, episodes: list, starts: list
         with h5py.File(demo / feature / "data.h5", "w") as f:
             f["data"] = np.stack([s["pose"], end]).astype(np.float64)
             f["timestamps"] = np.array([0, max(duration_us, 1)], dtype=np.int64)
+        if with_joints:
+            for f_name, key in joints.items():
+                q = np.asarray(s[key], dtype=np.float64)
+                (demo / f_name).mkdir(parents=True)
+                with h5py.File(demo / f_name / "data.h5", "w") as f:
+                    f["data"] = np.stack([q, q])
+                    f["timestamps"] = np.array([0, max(duration_us, 1)], dtype=np.int64)
         meta = json.loads((source_folders[s["demo"]] / "meta.json").read_text())
         meta = {k: v for k, v in meta.items() if k in ("t_start", "t_end", "right_arm_q", "torso_q", "container_pose", "container_offset")}
         meta.update(source_demo=s["demo"], start_index=s["start"], kind=s["kind"], start_pose=list(map(float, s["pose"])))
@@ -104,6 +115,11 @@ def main():
     parser.add_argument("--rot-std-deg", type=float, default=15.0)
     parser.add_argument("--fixed", action="store_true", help="perturb by exactly --pos-std m and --rot-std-deg deg, in random directions")
     parser.add_argument("--no-demo-starts", action="store_true", help="only the perturbed starts")
+    parser.add_argument("--reachable", type=int, default=0,
+                        help="instead of perturbed copies: this many starts the robot can really take (reachable.py; the "
+                             "same as eval_starts.py --reachable with the same --seed, which draws them in the same order)")
+    parser.add_argument("--min-distance", type=float, default=0.0,
+                        help="m, with --reachable: keep only starts at least this far from every training pose")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--duration", type=float, default=20.0, help="s per run at most")
     parser.add_argument("--speed", type=float, default=settings.get("speed", 0.7))
@@ -123,7 +139,8 @@ def main():
         {"training": list(range(len(episodes))), "validation": []}
     demos = (split[args.demos] if args.demos in ("validation", "training") else
              list(range(len(episodes))) if args.demos == "all" else [int(d) for d in args.demos.split(",")])
-    tag = args.tag or (f"{'fixed' if args.fixed else 'std'}_{args.pos_std * 100:g}cm_{args.rot_std_deg:g}deg_"
+    tag = args.tag or (f"reachable{args.reachable}_min{args.min_distance * 100:g}cm_seed{args.seed}" if args.reachable else
+                       f"{'fixed' if args.fixed else 'std'}_{args.pos_std * 100:g}cm_{args.rot_std_deg:g}deg_"
                        f"{args.demos.replace(',', '-')}_x{args.copies}_seed{args.seed}")
     goal = mean_pose(np.array([episodes[i][feature][-1] for i in split["training"]]))
     box = yaml.safe_load((ROOT / "configs" / "safety_configs.yaml").read_text())["workspace"]
@@ -132,7 +149,23 @@ def main():
     # The starts, drawn as in eval_starts.py
     rng = np.random.default_rng(args.seed)
     starts = []
-    for d in demos:
+    if args.reachable:  # poses the robot can really take, with their joints (the torso and right arm as in the demos)
+        from reachable import robot_for
+        robot = robot_for(source, episodes)
+        train_poses = np.concatenate([episodes[i][feature] for i in split["training"]])
+        firsts = np.array([episodes[d][feature][0, :3] for d in demos])
+        count = {d: 0 for d in demos}
+        sampled, _ = robot.sample(args.reachable if args.min_distance <= 0 else 50 * args.reachable, rng)
+        for p in sampled:
+            if np.min(np.linalg.norm(train_poses[:, :3] - p["pose"][:3], axis=1)) < args.min_distance:
+                continue
+            d = demos[int(np.argmin(np.linalg.norm(firsts - p["pose"][:3], axis=1)))]
+            count[d] += 1
+            starts.append({"demo": d, "start": count[d], "kind": "reachable", "pose": p["pose"], "left_arm_q": p["left_arm_q"],
+                           "torso_q": robot.torso_q, "right_arm_q": robot.right_q})
+            if len(starts) == args.reachable:
+                break
+    for d in ([] if args.reachable else demos):
         start = episodes[d][feature][0]
         candidates = [("demo", start)] + [("perturbed", perturb(start, rng, args.pos_std, args.rot_std_deg, args.fixed)) for _ in range(args.copies)]
         for k, (kind, pose) in enumerate(candidates):
@@ -179,6 +212,7 @@ def main():
     for i, s in enumerate(starts):
         key = (s["demo"], s["start"])
         row = {"index": i, "demo": s["demo"], "start": s["start"], "kind": s["kind"], "start_pose": list(map(float, s["pose"])),
+               **({"left_arm_q": list(map(float, s["left_arm_q"]))} if "left_arm_q" in s else {}),
                "start_pos_offset_m": float(np.linalg.norm(s["pose"][:3] - episodes[s["demo"]][feature][0, :3])),
                "start_rot_offset_deg": rotation_deg(s["pose"][3:7], episodes[s["demo"]][feature][0, 3:7]),
                "start_pos_error_to_goal_m": float(np.linalg.norm(s["pose"][:3] - goal[:3])),

@@ -65,6 +65,43 @@ def perturb(pose: np.ndarray, rng: np.random.Generator, pos: float, rot_deg: flo
     return np.concatenate([p, q if q[0] >= 0 else -q])
 
 
+# The course's success test (copied from scripts/evaluate_sim.py, same numbers): the rod's tip (its centre plus half its
+# length along its z axis) must lie within the container's radius of its axis and within its length
+ROD_HALF_LENGTH = 0.05
+CONTAINER_RADIUS, CONTAINER_HALF_LENGTH = 0.035, 0.09
+# Clearance: the container's walls stand at 3.2 cm from its axis and are 0.6 cm thick (the scene's container_wall_*), so
+# its inside is 2.9 cm in radius; the rod is 1.4 cm in radius, so its tip can sit at most 1.5 cm off the axis to drop in
+CLEAR_OFFSET = 0.029 - 0.014
+
+
+def rod_in_hand(dataset: Path) -> np.ndarray:
+    """The rod's pose in the left hand's frame (4x4), from the dataset's scene (its body "rod@...": pos and quat)."""
+    import re
+    scene = json.loads((Path(dataset) / "dataset_config.json").read_text())["scene"]
+    text = (ROOT / scene).read_text()
+    body = re.search(r'<body name="rod@[^"]*" pos="([^"]+)" quat="([^"]+)"', text)
+    T = np.eye(4)
+    T[:3, 3] = [float(v) for v in body.group(1).split()]
+    T[:3, :3] = quat_to_matrix(np.array([float(v) for v in body.group(2).split()]))
+    return T
+
+
+def rod_check(hand: np.ndarray, container: np.ndarray, T_rod_in_hand: np.ndarray) -> dict:
+    """The rod as held at this hand pose, against the container: the course's test, how far its tip is off the
+    container's axis, and how tilted it is from the container's axis."""
+    T_hand = np.eye(4)
+    T_hand[:3, :3], T_hand[:3, 3] = quat_to_matrix(hand[3:7] / np.linalg.norm(hand[3:7])), hand[:3]
+    T_rod = T_hand @ T_rod_in_hand
+    tip = T_rod[:3, 3] + ROD_HALF_LENGTH * T_rod[:3, 2]
+    centre, axis = container[:3], quat_to_matrix(container[3:7] / np.linalg.norm(container[3:7]))[:, 2]
+    along = float((tip - centre) @ axis)
+    radial = float(np.linalg.norm(tip - centre - along * axis))
+    tilt = float(np.degrees(np.arccos(np.clip(-T_rod[:3, 2] @ axis, -1, 1))))  # the rod points down into the opening
+    inside = abs(along) < CONTAINER_HALF_LENGTH and radial < CONTAINER_RADIUS
+    return {"rod_inside": bool(inside), "rod_clear": bool(inside and radial < CLEAR_OFFSET),
+            "rod_depth_m": CONTAINER_HALF_LENGTH - along, "rod_tip_offset_m": radial, "rod_tilt_deg": tilt}
+
+
 def main():
     settings = project_section("evaluate")
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -74,6 +111,9 @@ def main():
     parser.add_argument("--pos-std", type=float, default=0.05, help="m, position noise of the perturbed starts")
     parser.add_argument("--rot-std-deg", type=float, default=15.0, help="deg per axis, rotation noise of the perturbed starts")
     parser.add_argument("--fixed", action="store_true", help="perturb by exactly --pos-std m and --rot-std-deg deg, in random directions")
+    parser.add_argument("--reachable", type=int, default=0,
+                        help="instead of perturbed copies: this many starts the robot can really take (reachable.py: joint "
+                             "angles within the limits, no self-collision, in the workspace, above the table)")
     parser.add_argument("--tag", default="", help="suffix of the output files, e.g. _30cm_30deg")
     parser.add_argument("--duration", type=float, default=15.0, help="s per rollout (the demos take 4 to 6 s)")
     parser.add_argument("--seed", type=int, default=0)
@@ -99,6 +139,8 @@ def main():
         raise SystemExit(f"No {args.demos} demos for this policy: use --demos all or a list")
 
     goal = mean_pose(np.array([episodes[i][feature][-1] for i in split["training"]]))
+    T_rod = rod_in_hand(ROOT / dataset)
+    container = load_dataset(dataset, features=["container.pose"])[0]["container.pose"][-1]  # fixed in this dataset
     box = yaml.safe_load((ROOT / "configs" / "safety_configs.yaml").read_text())["workspace"]
     low, high = np.array([box["x"][0], box["y"][0], box["z"][0]]), np.array([box["x"][1], box["y"][1], box["z"][1]])
     dt = saved["dt"]
@@ -106,20 +148,48 @@ def main():
     settle_steps = int(round(1.0 / dt))
     rng = np.random.default_rng(args.seed)
 
+    # The starts: each demo's own start and its perturbed copies, or (--reachable) the demos' starts and poses the
+    # robot can really take, each counted with the demo whose start is closest
+    plan = []  # (demo, k, kind, start pose, left-arm joints or None)
+    if args.reachable:
+        from reachable import robot_for
+        robot = robot_for(ROOT / dataset, episodes)
+        sampled, rejected = robot.sample(args.reachable, rng)
+        print(f"{len(sampled)} reachable starts (rejected draws: {rejected})")
+        firsts = np.array([episodes[d][feature][0, :3] for d in demos])
+        count = {d: 0 for d in demos}
+        plan += [(d, 0, "demo", episodes[d][feature][0], None) for d in demos]
+        for s in sampled:
+            d = demos[int(np.argmin(np.linalg.norm(firsts - s["pose"][:3], axis=1)))]
+            count[d] += 1
+            plan.append((d, count[d], "reachable", s["pose"], s["left_arm_q"]))
+    else:
+        for d in demos:
+            demo0 = episodes[d][feature][0]
+            plan.append((d, 0, "demo", demo0, None))
+            plan += [(d, k + 1, "perturbed", perturb(demo0, rng, args.pos_std, args.rot_std_deg, args.fixed), None) for k in range(args.copies)]
+    train_poses = np.concatenate([episodes[i][feature] for i in split["training"]])
+
     results, paths = [], {}
     for d in demos:
         e = episodes[d]
         demo = e[feature]
         context = start_context(e, [feature])
-        starts = [("demo", demo[0])] + [("perturbed", perturb(demo[0], rng, args.pos_std, args.rot_std_deg, args.fixed)) for _ in range(args.copies)]
-        for k, (kind, start) in enumerate(starts):
+        starts = [(kind, start, q) for dd, k, kind, start, q in plan if dd == d]
+        for k, (kind, start, q_left) in enumerate(starts):
             with np.errstate(all="ignore"):
                 path = rollout(saved, start, n_steps, context=context)
             finite = bool(np.all(np.isfinite(path)))
             end = path[-1]
             r = {"demo": d, "start": k, "kind": kind, "diverged": not finite,
                  "start_pos_error_m": float(np.linalg.norm(start[:3] - goal[:3])),
-                 "start_rot_error_deg": rotation_deg(start[3:7], goal[3:7])}
+                 "start_rot_error_deg": rotation_deg(start[3:7], goal[3:7]),
+                 "start_pose": [float(v) for v in start],
+                 "start_to_data_m": float(np.min(np.linalg.norm(train_poses[:, :3] - start[:3], axis=1))),
+                 "start_to_data_deg": float(np.degrees(2 * np.arccos(np.clip(np.max(np.abs(
+                     train_poses[:, 3:7] @ (start[3:7] / np.linalg.norm(start[3:7])))), 0, 1))))}
+            if q_left is not None:
+                r["left_arm_q"] = [float(v) for v in q_left]
             if finite:
                 last_moves = np.linalg.norm(np.diff(path[-settle_steps:, :3], axis=0), axis=1)
                 r.update({"final_pos_error_m": float(np.linalg.norm(end[:3] - goal[:3])),
@@ -127,7 +197,8 @@ def main():
                           "final_pos_error_to_demo_end_m": float(np.linalg.norm(end[:3] - demo[-1, :3])),
                           "final_rot_error_to_demo_end_deg": rotation_deg(end[3:7], demo[-1, 3:7]),
                           "settled": bool(last_moves.max() < 1e-3),  # under 1 mm per step during the last second
-                          "left_workspace": bool(np.any(path[:, :3] < low) or np.any(path[:, :3] > high))})
+                          "left_workspace": bool(np.any(path[:, :3] < low) or np.any(path[:, :3] > high)),
+                          **rod_check(end, container, T_rod)})
                 if kind == "demo":
                     r["path_distance_m"] = _path_distance(demo, path)
                     r["straight_line_path_distance_m"] = _path_distance(demo, np.linspace(demo[0, :3], demo[-1, :3], 200))
@@ -148,7 +219,11 @@ def main():
                "final_pos_error_to_demo_end_m": mean("final_pos_error_to_demo_end_m"),
                "final_rot_error_to_demo_end_deg": mean("final_rot_error_to_demo_end_deg"),
                "median_final_pos_error_m": pct("final_pos_error_m", 50), "median_final_rot_error_deg": pct("final_rot_error_deg", 50),
-               "p90_final_pos_error_m": pct("final_pos_error_m", 90), "p90_final_rot_error_deg": pct("final_rot_error_deg", 90)}
+               "p90_final_pos_error_m": pct("final_pos_error_m", 90), "p90_final_rot_error_deg": pct("final_rot_error_deg", 90),
+               "rod_inside_rate": float(np.mean([r.get("rod_inside", False) for r in rows])),
+               "rod_clear_rate": float(np.mean([r.get("rod_clear", False) for r in rows])),
+               "median_rod_tip_offset_m": pct("rod_tip_offset_m", 50), "p90_rod_tip_offset_m": pct("rod_tip_offset_m", 90),
+               "median_rod_tilt_deg": pct("rod_tilt_deg", 50), "p90_rod_tilt_deg": pct("rod_tilt_deg", 90)}
         with_path = [r for r in ok if "path_distance_m" in r]
         if with_path:
             out["path_distance_m"] = float(np.mean([r["path_distance_m"] for r in with_path]))
@@ -158,7 +233,8 @@ def main():
     report = {"checkpoint": str(checkpoint), "dataset": dataset, "demos": demos, "settings": vars(args) | {"checkpoint": str(checkpoint)},
               "goal": goal.tolist(),
               "summary": {"demo starts": summary([r for r in results if r["kind"] == "demo"]),
-                          "perturbed starts": summary([r for r in results if r["kind"] == "perturbed"]),
+                          **({"reachable starts": summary([r for r in results if r["kind"] == "reachable"])} if args.reachable else
+                             {"perturbed starts": summary([r for r in results if r["kind"] == "perturbed"])}),
                           "all": summary(results)},
               "rollouts": results}
     out = run_folder / f"starts_evaluation{args.tag}.json"
@@ -168,6 +244,18 @@ def main():
               f"diverged {s['diverged']}, left the workspace {s['left_workspace']}; final error to the goal: median "
               f"{s['median_final_pos_error_m'] * 100:.1f} cm / {s['median_final_rot_error_deg']:.1f} deg, 90th percentile "
               f"{s['p90_final_pos_error_m'] * 100:.1f} cm / {s['p90_final_rot_error_deg']:.1f} deg")
+        print(f"{'':17s} rod (as held at the end) inside the container {s['rod_inside_rate']:.0%}, clear of the walls "
+              f"{s['rod_clear_rate']:.0%}; tip off the axis median {s['median_rod_tip_offset_m'] * 100:.1f} cm "
+              f"(90th percentile {s['p90_rod_tip_offset_m'] * 100:.1f}), tilt median {s['median_rod_tilt_deg']:.0f} deg "
+              f"(90th percentile {s['p90_rod_tilt_deg']:.0f})")
+    if args.reachable:  # how the outcome depends on the distance to the data
+        rows = [r for r in results if r["kind"] == "reachable"]
+        for a, b in [(0, 0.1), (0.1, 0.2), (0.2, 0.3), (0.3, np.inf)]:
+            sel = [r for r in rows if a <= r["start_to_data_m"] < b]
+            if sel:
+                print(f"  {a * 100:g}-{b * 100:g} cm from the training data: {len(sel):4d} starts, settled "
+                      f"{np.mean([r['settled'] for r in sel]):.0%}, rod inside {np.mean([r.get('rod_inside', False) for r in sel]):.0%}, "
+                      f"ran away {sum(r['left_workspace'] for r in sel)}")
     print(f"Saved {out}")
 
     if args.plot and paths:

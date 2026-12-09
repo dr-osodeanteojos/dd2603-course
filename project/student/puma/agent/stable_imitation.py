@@ -1,10 +1,10 @@
 import numpy as np
 import torch
 import torch.nn.functional as F
-from agent.neural_network import NeuralNetwork
-from agent.utils.ranking_losses import TripletLoss, TripletAngleLoss, TripletAngleLossSquared
-from agent.dynamical_system import DynamicalSystem
-from agent.utils.dynamical_system_operations import normalize_state
+from .neural_network import NeuralNetwork
+from .utils.ranking_losses import TripletLoss, TripletAngleLoss, TripletAngleLossSquared
+from .dynamical_system import DynamicalSystem
+from .utils.dynamical_system_operations import normalize_state
 
 
 class StableImitation:

@@ -14,6 +14,8 @@ import torch
 from torch import nn
 
 from rbylearn.learning.policies import feature_slices
+from puma.agent.stable_imitation import StableImitation
+
 
 class MyPolicy(nn.Module):
     def __init__(self, input_dim: int, output_dim: int, features=None):

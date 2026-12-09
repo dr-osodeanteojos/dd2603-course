@@ -1,4 +1,4 @@
-from agent.utils.dynamical_system_operations import denormalize_derivative, euler_integration, normalize_state, denormalize_state, get_derivative_normalized_state, project_to_manifold, euler_non_euclidean_1st_order, euler_non_euclidean_2nd_order, map_points_to_sphere
+from .utils.dynamical_system_operations import denormalize_derivative, euler_integration, normalize_state, denormalize_state, get_derivative_normalized_state, project_to_manifold, euler_non_euclidean_1st_order, euler_non_euclidean_2nd_order, map_points_to_sphere
 import torch
 import numpy as np
 

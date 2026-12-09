@@ -41,6 +41,7 @@ stabilization_window_size: int = 2  # stability window size
 triplet_margin: float = 1e-8  # triplet loss margin
 
 """ Data """
+bend_demos_to_goal: bool = True  # bend each demo smoothly so it ends exactly at the goal (all demos then share one end)
 POSE = "left.ee.pose"
 VELOCITY = "left.commands.arm.ee.velocity"
 
@@ -78,6 +79,12 @@ def course_data(window_size):
     goal = np.mean([d[-1] for d in demos], axis=0)
     goal[3:] /= np.linalg.norm(goal[3:])
 
+    # The demos end up to 3.4 cm and 26 deg apart: the imitation loss then asks to stop at each demo's own end, the
+    # triplet loss at the goal. Bending each demo by a correction growing from 0 (start) to its end's error (end)
+    # makes every demo end exactly at the goal: only the imitation windows change, not the course's data
+    if bend_demos_to_goal:
+        demos = [bend_to_goal(d, goal) for d in demos]
+
     # Windows: every demo padded with its last pose to the same length, then one window per start index
     length = max(len(d) for d in demos)
     padded = [np.concatenate([d, np.repeat(d[-1:], length + window_size - 1 - len(d), axis=0)]) for d in demos]
@@ -86,6 +93,21 @@ def course_data(window_size):
     return {"demonstrations_train": windows.astype(np.float32), "goal": goal.astype(np.float32),
             "pos_scale": scales[POSE][:3].astype(np.float32), "vel_scale": scales[VELOCITY].astype(np.float32),
             "dt": config["policy"]["dt"]}
+
+
+def bend_to_goal(demo, goal):
+    """The demo (n x 7: position, quaternion) bent so it ends at the goal: position + s (goal - end), and the
+    rotation turned by s times the rotation from its end to the goal (about the base frame), with s from 0 to 1"""
+    from rbylearn.utils.geometry import matrix_to_quat, quat_to_matrix, so3_exp, so3_log
+    s = np.linspace(0.0, 1.0, len(demo))
+    R_end, R_goal = quat_to_matrix(demo[-1, 3:]), quat_to_matrix(goal[3:])
+    w = so3_log(R_goal @ R_end.T)  # rotation vector from the end's orientation to the goal's
+    out = demo.copy()
+    out[:, :3] += s[:, None] * (goal[:3] - demo[-1, :3])
+    for k in range(len(demo)):
+        q = matrix_to_quat(so3_exp(s[k] * w) @ quat_to_matrix(demo[k, 3:]))
+        out[k, 3:] = q if q[0] >= 0 else -q  # qw >= 0, as the course's quaternion_sign step
+    return out
 
 
 """ Dynamical system operations (PUMA's agent/utils/dynamical_system_operations.py, for R3 x S3 with [v, w]) """

@@ -540,5 +540,6 @@ class MyPolicy(nn.Module):
         np.ndarray
             The output vector, of shape (output_dim,).
         """
-        # TODO: your method's way to produce an action (e.g. integrate the learned flow, or denoise)
-        raise NotImplementedError("MyPolicy.predict")
+        # The pose on the manifold (as in the rollouts while training), then phi(psi(x)): the normalised [v, w]
+        x_t = project_to_manifold(torch.as_tensor(x, dtype=torch.float32, device=self.device)[None])
+        return self.decoder_dx(self.encoder(x_t))[0].cpu().numpy()

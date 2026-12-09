@@ -17,35 +17,33 @@
 dataset: datasets/insertion_fixed_container_pose # options: datasets/insertion_container, datasets/insertion_fixed_container_pose, datasets/insertion_container_with_obstacle
 
 # 1. Your policy: what it is, what it sees, what it does
-policy_name: policy_baseline_2 # its runs are saved in policies/<policy_name>/
+policy_name: puma_policy # its runs are saved in policies/<policy_name>/
 
 policy:
-  type: student/example_policy.py:ExamplePolicy  # YOURS: student/my_policy.py:MyPolicy
-  hidden: [64, 64]
-  embedding_noise: 0.1 # training only: noise added to the (normalised) vision embeddings
+  type: student/puma_policy.py:MyPolicy  # PUMA (its settings are at the top of student/puma_policy.py); baseline: student/example_policy.py:ExamplePolicy
   input_features: [left.ee.pose]
   embedding_dim: 3 # the vision encoder's output reduced to its first 3 principal components (PCA), or null for all (1024) of it
-  output_features: [left.commands.arm.ee.velocity, left.commands.gripper]
+  output_features: [left.commands.arm.ee.velocity]
   chunk_size: 1 # how many actions the policy predicts at once (action chunking)
   execute_steps: 1 # how many of the predicted actions the robot runs before the next prediction
 
 # 2. Training the policy (python scripts/train.py)
 training:
-  epochs: 1000
-  batch_size: 256
-  lr: 0.001
-  weight_decay: 0.0001 # pulls the weights towards zero (AdamW)
+  epochs: 1300 # PUMA trains 41k steps; 7860 training rows / batch_size 256 = 31 loss() calls per epoch
+  batch_size: 256 # only sets how many loss() calls an epoch has: PUMA samples its own batches (batch_size in puma_policy.py)
+  lr: 0.0001 # PUMA's R3S3 settings
+  weight_decay: 0.0
   seed: 0
-  checkpoint_every: 100
-  rollout_every: 100
+  checkpoint_every: 50
+  rollout_every: 10
 
 # 3. Running a trained policy (python scripts/run_policy.py)
 run:
-  checkpoint: policies/policy_baseline_2/checkpoints/best.pt   # YOURS: policies/{policy_name}/checkpoints/best.pt
+  checkpoint: policies/{policy_name}/checkpoints/best.pt
 
 # 4. Scoring a trained policy in the simulator (python scripts/evaluate_insertion_sim.py)
 evaluate:
-  checkpoint: policies/policy_baseline_2/checkpoints/best.pt   # YOURS: policies/{policy_name}/checkpoints/best.pt
+  checkpoint: policies/{policy_name}/checkpoints/best.pt
   demos: validation # "validation", "all", or a list such as [24, 27]
 
 report: 

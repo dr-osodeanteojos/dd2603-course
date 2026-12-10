@@ -33,20 +33,24 @@ weight_decay: float = 0.0000  # AdamW weight decay (set by training: weight_deca
 
 """ Contrastive Imitation """
 triplet_type: str = 'spherical'  # distance metric used in triplet loss
-imitation_loss_weight: float = 1  # imitation loss weight
+imitation_loss_weight: float = 1.5  # imitation loss weight
 stabilization_loss_weight: float = 1  # stability loss weight
 boundary_loss_weight: float = 0.001  # boundary loss weight
+gripper_loss_weight: float = 1  # weight of the gripper's regression error (part of the imitation loss)
+gripper_noise_position_std: float = 0.01  # m, noise on the poses the gripper is learnt at (as the course's corrective_noise)
+gripper_noise_rotation_std_deg: float = 3.0  # deg per axis, the same for the orientation
 imitation_window_size: int = 15  # imitation window size
 stabilization_window_size: int = 2  # stability window size
 triplet_margin: float = 1e-8  # triplet loss margin
 
 """ Data """
-bend_demos_to_goal: bool = True  # bend each demo smoothly so it ends exactly at the goal (all demos then share one end)
+bend_demos_to_goal: bool = True  # bend each demo smoothly so it ends exactly at the goal (all demos then share one end); the default of policy: bend_demos_to_goal in project.yaml
 POSE = "left.ee.pose"
 VELOCITY = "left.commands.arm.ee.velocity"
+GRIPPER = "left.commands.gripper"  # an extra output, learnt by plain regression in the imitation loss (as example_policy)
 
 
-def course_data(window_size):
+def course_data(window_size, bend=bend_demos_to_goal):
     """
     What PUMA needs from the training demos (instead of PUMA's data_preprocessing), made with the course's own
     preprocessing, as train_from_config does: the demos cut into windows, the goal, and the normalisation's scales.
@@ -70,10 +74,12 @@ def course_data(window_size):
     scales = {f: s.scale[f] for s in pipeline.steps if isinstance(s, Normalize) for f in s.scale}
 
     # Each demo without the noisy copies corrective_noise appended (where the timestamps jump back)
-    demos = []
+    demos, grippers = [], []
     for e in train:
         jumps = np.flatnonzero(np.diff(e[POSE + ".timestamps"]) < 0)
-        demos.append(e[POSE][:jumps[0] + 1] if len(jumps) else e[POSE])
+        end = jumps[0] + 1 if len(jumps) else len(e[POSE])
+        demos.append(e[POSE][:end])
+        grippers.append(e[GRIPPER][:end])  # (n, 1), the gripper command at each pose (not normalised: 0 open, 0.72 closed)
 
     # Goal: mean of the last poses (quaternion_sign made qw >= 0, so the quaternions can be averaged)
     goal = np.mean([d[-1] for d in demos], axis=0)
@@ -82,13 +88,16 @@ def course_data(window_size):
     # The demos end up to 3.4 cm and 26 deg apart: the imitation loss then asks to stop at each demo's own end, the
     # triplet loss at the goal. Bending each demo by a correction growing from 0 (start) to its end's error (end)
     # makes every demo end exactly at the goal: only the imitation windows change, not the course's data
-    if bend_demos_to_goal:
+    if bend:
         demos = [bend_to_goal(d, goal) for d in demos]
+
+    # The gripper as an 8th row of the windows, after the pose (the bending only changes the pose)
+    demos = [np.concatenate([d, g], axis=1) for d, g in zip(demos, grippers)]
 
     # Windows: every demo padded with its last pose to the same length, then one window per start index
     length = max(len(d) for d in demos)
     padded = [np.concatenate([d, np.repeat(d[-1:], length + window_size - 1 - len(d), axis=0)]) for d in demos]
-    windows = np.stack([np.stack([p[k:k + window_size].T for k in range(length)]) for p in padded])  # (demos, starts, 7, window)
+    windows = np.stack([np.stack([p[k:k + window_size].T for k in range(length)]) for p in padded])  # (demos, starts, 8, window)
 
     return {"demonstrations_train": windows.astype(np.float32), "goal": goal.astype(np.float32),
             "pos_scale": scales[POSE][:3].astype(np.float32), "vel_scale": scales[VELOCITY].astype(np.float32),
@@ -160,7 +169,7 @@ class DynamicalSystem():
         Maps latent state to task state derivative
         """
         # Get desired velocity (phi): the course's normalised [v, w]
-        dx_t_d_normalized = self.model.decoder_dx(y_t)
+        dx_t_d_normalized = self.model.decoder_dx(y_t)[:, :6]  # the gripper (output 6) is not part of the state's derivative
 
         # Denormalize velocity: v in m/s, w in rad/s (base frame)
         return dx_t_d_normalized * self.vel_scale
@@ -211,7 +220,7 @@ class DynamicalSystem():
 
 
 class MyPolicy(nn.Module):
-    def __init__(self, input_dim: int, output_dim: int, features=None):
+    def __init__(self, input_dim: int, output_dim: int, bend_demos_to_goal: bool = bend_demos_to_goal, features=None):
         """
         Description
         -----------
@@ -223,6 +232,9 @@ class MyPolicy(nn.Module):
             The size of the input vector x (the input_features of student/project.yaml, side by side).
         output_dim : int
             The size of the output vector y (chunk_size actions, each the output_features side by side).
+        bend_demos_to_goal : bool
+            Whether the imitation loss uses the demos bent to end at the goal (see course_data), or the demos as they are
+            (policy: bend_demos_to_goal in student/project.yaml; saved with the checkpoint).
         features : dict, optional
             Where each feature sits in x and y, e.g.
             {"inputs": {"left.ee.pose": [7], "container.embedding": [6]},  # [1027] with embedding_dim: null
@@ -232,6 +244,7 @@ class MyPolicy(nn.Module):
         """
         super().__init__()
         self.slices = feature_slices(features) if features else {}
+        self.bend_demos_to_goal = bend_demos_to_goal
 
         # Settings used by the losses (PUMA's StableImitation.__init__ reads them from its params)
         self.dim_manifold = manifold_dimensions
@@ -244,6 +257,7 @@ class MyPolicy(nn.Module):
         self.imitation_loss_weight = imitation_loss_weight
         self.stabilization_loss_weight = stabilization_loss_weight
         self.boundary_loss_weight = boundary_loss_weight
+        self.gripper_loss_weight = gripper_loss_weight
 
         # Losses
         self.mse_loss = torch.nn.MSELoss()
@@ -346,8 +360,20 @@ class MyPolicy(nn.Module):
         """
         Imitation learning loss
         """
+        # The windows' 8th row is the gripper command, the first 7 the pose
+        gripper_sample = state_sample[:, self.dim_state:, 0]
+        state_sample = state_sample[:, :self.dim_state]
+
         # Create dynamical system
         dynamical_system = self.init_dynamical_system(initial_states=state_sample[:, :, 0])
+
+        # Gripper: plain regression at the window's first pose (as example_policy), moved by noise as the course's
+        # corrective_noise moves the baseline's poses (same label): the demos' end, where the gripper opens, becomes a
+        # region around the goal instead of a point next to where PUMA stops
+        gripper_error = 0
+        if self.decoder3_dx.out_features > 6:
+            x_noisy = self.corrective_noise(state_sample[:, :, 0].to(self.device))
+            gripper_error = self.mse_loss(self.decoder_dx(self.encoder(x_noisy))[:, 6:], gripper_sample.to(self.device))
 
         # Compute imitation error for transition window
         imitation_error_accumulated = 0
@@ -361,7 +387,17 @@ class MyPolicy(nn.Module):
 
         imitation_error_accumulated = imitation_error_accumulated / (self.imitation_window_size - 1)
 
-        return imitation_error_accumulated * self.imitation_loss_weight
+        return (imitation_error_accumulated + self.gripper_loss_weight * gripper_error) * self.imitation_loss_weight
+
+    def corrective_noise(self, x):
+        """
+        The poses x (batch, 7) moved as the course's corrective_noise step moves them: Gaussian noise on the position
+        (m, through the normalisation's pos_scale) and a random rotation exp(w) R, w Gaussian per axis (base frame)
+        """
+        position = x[:, :3] + torch.randn_like(x[:, :3]) * gripper_noise_position_std / self.pos_scale
+        w = torch.randn_like(x[:, :3]) * np.deg2rad(gripper_noise_rotation_std_deg)
+        tangent = 0.5 * quaternion_product(torch.cat([torch.zeros_like(w[:, :1]), w], dim=1), x[:, 3:7])
+        return project_to_manifold(torch.cat([position, exp_map_sphere(x[:, 3:7], tangent)], dim=1))
 
     def triplet_stability_loss(self, state_sample):
         """
@@ -503,7 +539,7 @@ class MyPolicy(nn.Module):
         """
         # First call: the demos, the goal and the scales
         if self.demonstrations_train is None:
-            data = course_data(self.imitation_window_size)
+            data = course_data(self.imitation_window_size, self.bend_demos_to_goal)
             self.demonstrations_train = data["demonstrations_train"]
             self.n_demonstrations = len(self.demonstrations_train)
             for name in ("goal", "pos_scale", "vel_scale", "dt"):
@@ -563,5 +599,6 @@ class MyPolicy(nn.Module):
             The output vector, of shape (output_dim,).
         """
         # The pose on the manifold (as in the rollouts while training), then phi(psi(x)): the normalised [v, w]
+        # (and the gripper command, if output_features has it)
         x_t = project_to_manifold(torch.as_tensor(x, dtype=torch.float32, device=self.device)[None])
         return self.decoder_dx(self.encoder(x_t))[0].cpu().numpy()

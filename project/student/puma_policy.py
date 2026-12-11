@@ -44,13 +44,14 @@ stabilization_window_size: int = 2  # stability window size
 triplet_margin: float = 1e-8  # triplet loss margin
 
 """ Data """
-bend_demos_to_goal: bool = True  # bend each demo smoothly so it ends exactly at the goal (all demos then share one end); the default of policy: bend_demos_to_goal in project.yaml
+# The demos are those of student/project.yaml's dataset, as they are. To train on demos that all end at the goal, use the
+# bent dataset (student/tools/make_bent_dataset.py -> datasets/insertion_fixed_container_pose_bent) as the dataset
 POSE = "left.ee.pose"
 VELOCITY = "left.commands.arm.ee.velocity"
 GRIPPER = "left.commands.gripper"  # an extra output, learnt by plain regression in the imitation loss (as example_policy)
 
 
-def course_data(window_size, bend=bend_demos_to_goal):
+def course_data(window_size):
     """
     What PUMA needs from the training demos (instead of PUMA's data_preprocessing), made with the course's own
     preprocessing, as train_from_config does: the demos cut into windows, the goal, and the normalisation's scales.
@@ -85,13 +86,7 @@ def course_data(window_size, bend=bend_demos_to_goal):
     goal = np.mean([d[-1] for d in demos], axis=0)
     goal[3:] /= np.linalg.norm(goal[3:])
 
-    # The demos end up to 3.4 cm and 26 deg apart: the imitation loss then asks to stop at each demo's own end, the
-    # triplet loss at the goal. Bending each demo by a correction growing from 0 (start) to its end's error (end)
-    # makes every demo end exactly at the goal: only the imitation windows change, not the course's data
-    if bend:
-        demos = [bend_to_goal(d, goal) for d in demos]
-
-    # The gripper as an 8th row of the windows, after the pose (the bending only changes the pose)
+    # The gripper as an 8th row of the windows, after the pose
     demos = [np.concatenate([d, g], axis=1) for d, g in zip(demos, grippers)]
 
     # Windows: every demo padded with its last pose to the same length, then one window per start index
@@ -102,21 +97,6 @@ def course_data(window_size, bend=bend_demos_to_goal):
     return {"demonstrations_train": windows.astype(np.float32), "goal": goal.astype(np.float32),
             "pos_scale": scales[POSE][:3].astype(np.float32), "vel_scale": scales[VELOCITY].astype(np.float32),
             "dt": config["policy"]["dt"]}
-
-
-def bend_to_goal(demo, goal):
-    """The demo (n x 7: position, quaternion) bent so it ends at the goal: position + s (goal - end), and the
-    rotation turned by s times the rotation from its end to the goal (about the base frame), with s from 0 to 1"""
-    from rbylearn.utils.geometry import matrix_to_quat, quat_to_matrix, so3_exp, so3_log
-    s = np.linspace(0.0, 1.0, len(demo))
-    R_end, R_goal = quat_to_matrix(demo[-1, 3:]), quat_to_matrix(goal[3:])
-    w = so3_log(R_goal @ R_end.T)  # rotation vector from the end's orientation to the goal's
-    out = demo.copy()
-    out[:, :3] += s[:, None] * (goal[:3] - demo[-1, :3])
-    for k in range(len(demo)):
-        q = matrix_to_quat(so3_exp(s[k] * w) @ quat_to_matrix(demo[k, 3:]))
-        out[k, 3:] = q if q[0] >= 0 else -q  # qw >= 0, as the course's quaternion_sign step
-    return out
 
 
 """ Dynamical system operations (PUMA's agent/utils/dynamical_system_operations.py, for R3 x S3 with [v, w]) """
@@ -220,7 +200,7 @@ class DynamicalSystem():
 
 
 class MyPolicy(nn.Module):
-    def __init__(self, input_dim: int, output_dim: int, bend_demos_to_goal: bool = bend_demos_to_goal, features=None):
+    def __init__(self, input_dim: int, output_dim: int, features=None):
         """
         Description
         -----------
@@ -232,9 +212,6 @@ class MyPolicy(nn.Module):
             The size of the input vector x (the input_features of student/project.yaml, side by side).
         output_dim : int
             The size of the output vector y (chunk_size actions, each the output_features side by side).
-        bend_demos_to_goal : bool
-            Whether the imitation loss uses the demos bent to end at the goal (see course_data), or the demos as they are
-            (policy: bend_demos_to_goal in student/project.yaml; saved with the checkpoint).
         features : dict, optional
             Where each feature sits in x and y, e.g.
             {"inputs": {"left.ee.pose": [7], "container.embedding": [6]},  # [1027] with embedding_dim: null
@@ -244,7 +221,6 @@ class MyPolicy(nn.Module):
         """
         super().__init__()
         self.slices = feature_slices(features) if features else {}
-        self.bend_demos_to_goal = bend_demos_to_goal
 
         # Settings used by the losses (PUMA's StableImitation.__init__ reads them from its params)
         self.dim_manifold = manifold_dimensions
@@ -539,7 +515,7 @@ class MyPolicy(nn.Module):
         """
         # First call: the demos, the goal and the scales
         if self.demonstrations_train is None:
-            data = course_data(self.imitation_window_size, self.bend_demos_to_goal)
+            data = course_data(self.imitation_window_size)
             self.demonstrations_train = data["demonstrations_train"]
             self.n_demonstrations = len(self.demonstrations_train)
             for name in ("goal", "pos_scale", "vel_scale", "dt"):

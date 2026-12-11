@@ -58,7 +58,8 @@ For each variant, one parameter at a time from the base setting, 3 values each: 
 ## Notes
 
 - The goal is the mean of the 13 training demos' last poses.
-- **Bent demos** (`bend_demos_to_goal` in `puma_policy.py`): the imitation loss uses the training demos bent to end at
-  the goal (at most 3.4 cm and 26 deg, at the end). The course's data and evaluation are unchanged. To confirm with the TAs.
+- **Bent demos** (the dataset `datasets/insertion_fixed_container_pose_bent`, made by `make_bent_dataset.py`): the
+  demos bent to end at the goal (at most 3.4 cm and 26 deg for the training demos, at the end), for every policy trained on
+  it (PUMA and the baseline). The original dataset is unchanged. To confirm with the TAs.
 - The course picks `best.pt` against the validation demos' own (unbent) ends. Our script validates against the bent
   validation demos and picks `best_bent.pt`.

@@ -1,6 +1,6 @@
 """
 Interactive 3D view (one HTML file, opens in a browser) of the demos, the start points, PUMA's sampled points, the
-robot and the scene and, given an eval_ood.py folder, the rollouts.
+robot and the scene and, given an eval_offline.py folder, the rollouts.
 
 Everything is in the robot's base frame (that of left.ee.pose). The robot, the rod in its left hand, the container in
 its right hand and the table are drawn from the simulator's own MuJoCo model (robot_scene.py). Pick a trajectory (a demo, or a policy's rollout) and play it: the robot follows it (a demo: its recorded
@@ -10,7 +10,7 @@ The panel on the left shows or hides each part (checkboxes, or their keys), and 
 the keys. Mouse: drag to turn, scroll to zoom, right-drag to move.
 
     python student/tools/interactive_plot.py                              # demos, starts, robot and scene
-    python student/tools/interactive_plot.py --results results/ood_eval   # plus the rollouts of an eval_ood.py run
+    python student/tools/interactive_plot.py --results results/offline    # plus the rollouts of an eval_offline.py run
 
 Writes <results>/interactive.html, or results/interactive.html without --results.
 """
@@ -30,8 +30,7 @@ from rbylearn.project import load_project  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 FEATURE = "left.ee.pose"
-OUTCOME_COLORS = {"converged": "#2ca02c", "stopped elsewhere": "#ff7f0e", "left workspace": "#d62728",
-                  "still moving": "#9467bd", "diverged": "#000000"}
+OUTCOME_COLORS = {"converged": "#2ca02c", "did not converge": "#ff7f0e", "diverged": "#000000"}  # eval_offline.py's outcomes
 POLICY_KEYS = ("q", "w", "e", "r")
 MAX_FRAMES = 90
 
@@ -170,7 +169,7 @@ def build(out_html: Path, results_dir: Path | None = None, n_puma_samples: int =
     split = split or {"training": list(range(len(episodes))), "validation": []}
     train_ids, val_ids = split["training"], split.get("validation", [])
     if results is None:
-        from eval_ood import mean_pose
+        from eval_common import mean_pose
         goal = mean_pose(np.array([episodes[i][FEATURE][-1] for i in train_ids]))
         positions = np.concatenate([episodes[i][FEATURE][:, :3] for i in train_ids])
         centre, half = (positions.max(0) + positions.min(0)) / 2, (positions.max(0) - positions.min(0)) / 2
@@ -223,10 +222,10 @@ def build(out_html: Path, results_dir: Path | None = None, n_puma_samples: int =
 
     if results is not None:
         S = np.array([s["pose"] for s in results["starts"]])
-        hover = [f"start #{k}: {s['outside_box_m'] * 100:.0f} cm outside PUMA's box, turned {s['rot_offset_deg']:.0f} deg from "
+        hover = [f"start #{k} ({s['cell_label']}): {s['distance_m'] * 100:.0f} cm and {s['rotation_deg']:.0f} deg from "
                  f"demo {s['anchor_demo']}'s start" for k, s in enumerate(results["starts"])]
         add(go.Scatter3d(x=r3(S[:, 0]), y=r3(S[:, 1]), z=r3(S[:, 2]), mode="markers", marker=dict(size=3, color="#d62728"),
-                         text=hover, hoverinfo="text"), "5", "Evaluated starts (outside PUMA's box)")
+                         text=hover, hoverinfo="text"), "5", "Evaluated starts")
 
     # PUMA's box, samples, goal, workspace -----------------------------------------------------------------------
     xs, ys, zs = box_lines(centre - half, centre + half)
@@ -282,8 +281,8 @@ def build(out_html: Path, results_dir: Path | None = None, n_puma_samples: int =
                       [("converged", int(k)) for k in pick_rng.permutation(successes)[:20]])
             for kind, k in chosen:
                 r, s = rows[k], results["starts"][k]
-                info = (f"{name}, start #{k} ({s['outside_box_m'] * 100:.0f} cm outside PUMA's box, turned "
-                        f"{s['rot_offset_deg']:.0f} deg): {r['outcome']}, ends {r.get('final_pos_error_m', np.nan) * 100:.1f} cm / "
+                info = (f"{name}, start #{k} ({s['distance_m'] * 100:.0f} cm and {s['rotation_deg']:.0f} deg from demo "
+                        f"{s['anchor_demo']}'s start): {r['outcome']}, ends {r.get('final_pos_error_m', np.nan) * 100:.1f} cm / "
                         f"{r.get('final_rot_error_deg', np.nan):.1f} deg from the goal")
                 q0 = s.get("q_start", episodes[s["anchor_demo"]]["left.arm.joints.position"][0])
                 animations.append(rollout_animation(drawing, P[k], q0, episodes[s["anchor_demo"]], f"{name} #{k}",
@@ -436,7 +435,7 @@ select(0);
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--results", type=Path, default=None, help="an eval_ood.py output folder (results.json, paths.npz)")
+    parser.add_argument("--results", type=Path, default=None, help="an eval_offline.py output folder (results.json, paths.npz)")
     parser.add_argument("--out", type=Path, default=None, help="HTML file (default: <results>/interactive.html or results/interactive.html)")
     parser.add_argument("--puma-samples", type=int, default=300, help="PUMA's sampled points drawn (its batch size: 300)")
     args = parser.parse_args()

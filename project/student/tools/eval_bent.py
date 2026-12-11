@@ -1,10 +1,10 @@
 """
-Score policies against the demos bent to the goal (puma_policy.bend_to_goal), next to the course's own score against the
+Score policies against the demos bent to the goal (eval_common.bend_to_goal, as in the bent dataset), next to the course's own score against the
 demos as recorded.
 
 The course's evaluation (scripts/train.py: evaluation.json, and the best.pt it keeps) rolls a policy out from each demo's
 start and measures how far it ends from that demo's own last pose, and how far its path is from that demo's path. A
-policy trained with bend_demos_to_goal (PUMA) learns one end for every demo: the goal, the mean of the training demos'
+policy trained on the bent dataset learns one end for every demo: the goal, the mean of the training demos'
 last poses, up to ~5 cm and ~30 deg from a demo's own end. So the course's numbers count that difference as an error
 even when the policy stops exactly at the goal, where the rod is well inside the container. This tool computes the
 same metrics against both references, for any policy (the baseline too), from the same rollouts:
@@ -43,14 +43,13 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "student"))
-from puma_policy import bend_to_goal  # noqa: E402  (the bending PUMA trains with)
 
 from rbylearn.learning.data import load_dataset  # noqa: E402
 from rbylearn.learning.evaluation import _demo_rollout, _path_distance  # noqa: E402
 from rbylearn.learning.policies import load_policy  # noqa: E402
 from rbylearn.project import project_section  # noqa: E402
 
-from eval_ood import mean_pose, rotation_deg  # noqa: E402  (same folder)
+from eval_common import bend_to_goal, mean_pose, rotation_deg  # noqa: E402  (same folder)
 
 FEATURE = "left.ee.pose"
 DURATION_FACTOR = 1.5  # rollouts last this many times the demo's duration (as the course's evaluation)
@@ -63,6 +62,8 @@ def run_data(checkpoint: Path):
     config = saved["config"]
     split = json.loads((run / "split.json").read_text())
     episodes = load_dataset(config["dataset"], features=config.get("dataset_features"))
+    if "bent_to_goal" in episodes[0].get("meta", {}):  # trained on the bent dataset: "original" is still the recorded demos
+        episodes = load_dataset(ROOT / episodes[0]["meta"]["bent_to_goal"]["source"], features=config.get("dataset_features"))
     raw = {name: [episodes[i] for i in ids] for name, ids in split.items() if ids}
     goal = mean_pose(np.array([e[FEATURE][-1] for e in raw["training"]]))  # puma_policy's goal: the training demos' mean end
     return saved, split, raw, goal
@@ -86,7 +87,7 @@ def evaluate_checkpoint(checkpoint: Path, out: Path) -> dict:
 
     saved, split, raw, goal = run_data(checkpoint)
     result = {"checkpoint": str(checkpoint), "goal": goal.tolist(),
-              "bend_demos_to_goal": getattr(saved["policy"], "bend_demos_to_goal", None)}
+              "bend_demos_to_goal": str(saved["config"]["dataset"]).rstrip("/").endswith("_bent")}  # trained on the bent dataset
     out.mkdir(parents=True, exist_ok=True)
     for name, episodes in raw.items():
         per_demo, curves, styles = {}, {}, {}
@@ -113,6 +114,9 @@ def select(run: Path, out: Path) -> Path:
     """Every checkpoint of the run rolled out from the validation demos' starts (as the trainer's rollout_distance), scored
     against the original ends (the trainer's best.pt) and the bent ones (the goal); the best by the latter -> best_bent.pt."""
     folder = run / "checkpoints"
+    if not folder.is_dir() or not any(folder.glob("*.pt")):
+        runs = sorted(p.parent.parent.name for p in (ROOT / "policies").glob("*/checkpoints/*.pt"))
+        raise SystemExit(f"No checkpoints in {folder}. Runs with checkpoints: {', '.join(sorted(set(runs))) or 'none'}")
     names = sorted((p for p in folder.glob("*.pt") if p.name != "best_bent.pt"),
                    key=lambda p: (not p.stem.startswith("epoch_"), int(p.stem[6:]) if p.stem.startswith("epoch_") else 0, p.name))
     _, _, raw, goal = run_data(names[0])

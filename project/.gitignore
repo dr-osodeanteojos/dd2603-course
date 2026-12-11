@@ -28,3 +28,4 @@ datasets/
 # MuJoCo's own warnings log, and sim evaluations of the pretrained policy
 MUJOCO_LOG.TXT
 policies/pretrained/*_sim_evaluation.json
+results/

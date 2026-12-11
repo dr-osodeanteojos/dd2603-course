@@ -50,7 +50,7 @@ from rbylearn.learning.evaluation import _demo_rollout, _path_distance  # noqa: 
 from rbylearn.learning.policies import load_policy  # noqa: E402
 from rbylearn.project import project_section  # noqa: E402
 
-from eval_starts import mean_pose, rotation_deg  # noqa: E402  (same folder)
+from eval_ood import mean_pose, rotation_deg  # noqa: E402  (same folder)
 
 FEATURE = "left.ee.pose"
 DURATION_FACTOR = 1.5  # rollouts last this many times the demo's duration (as the course's evaluation)

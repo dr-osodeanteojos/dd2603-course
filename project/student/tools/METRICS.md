@@ -31,7 +31,7 @@ the policy (controller, joint limits, safety stops, physics, the rod's fall): te
 | Imitation | DTW | offline | Path distance to the validation demo, from its start, with time aligned (a slower or faster rollout is not penalised). |
 | Stability | Converged | both | Ends inside the region of convergence, 1 cm and 5 deg around the goal, and has stopped moving. Offline within 60 s; in the simulator within the run's time limit. |
 | Stability | Convergence time | both | Time until it enters the region and stays: median and max. |
-| Stability | Violation rate | offline | Share of starts where one step does not bring the latent state closer to the goal (PUMA's stability condition; 0 by construction with a hard constraint). |
+| Stability | Violation rate | offline | Share of starts whose rollout has at least one step (outside the region) where the latent distance to the goal grows (PUMA's stability condition; 0 by construction with a hard constraint). |
 
 Each metric is reported per grid cell. Offline, converged also means the rod is inside (the goal pose passes the
 course's test). In the simulator, converged but rod not inside points to the task (release, fall); converged offline
@@ -45,7 +45,7 @@ Two PUMA variants, compared on every setting:
 - **Spherical** (PUMA's original): the stability loss measures the latent distance to the goal as an angle.
 - **Euclidean** (modified): the same loss with the straight-line latent distance.
 
-For each variant, one parameter at a time from the base setting, 3 values each: 9 runs per variant, 18 in all (about
+For each variant, one parameter at a time from the base setting (imitation weight 1.5, gripper on, the values in bold below), 3 values each: 9 runs per variant, 18 in all (about
 5 h of training). Offline metrics only, at `best_bent.pt` (see below). The simulator only for the final policies.
 
 | Parameter | Values (base in bold) |

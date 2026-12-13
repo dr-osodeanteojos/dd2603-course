@@ -90,7 +90,11 @@ def one_run(checkpoint: str, demo: int, goal: np.ndarray, duration: float, speed
     from run_policy import PolicyController
     from evaluate_sim import last_pose, task_result
 
-    controller = PolicyController(checkpoint, demo, speed, duration=duration, dataset=str(ec.EVAL_DATASET), wait_for_enter=False)
+    # goal_tolerance (0, 0): run_policy would stop the run as soon as the hand is within 0.5 cm / 3 deg of the goal, before
+    # it stands still (so "converged" could not be told) and before the policy releases the rod. Without it the run ends
+    # when the policy releases the rod (plus 3 s), stops moving for 3 s, or times out
+    controller = PolicyController(checkpoint, demo, speed, duration=duration, dataset=str(ec.EVAL_DATASET),
+                                  goal_tolerance=(0.0, 0.0), wait_for_enter=False)
     try:
         controller.run()
     finally:

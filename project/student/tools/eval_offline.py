@@ -41,7 +41,8 @@ from rbylearn.learning.evaluation import rollout  # noqa: E402
 from rbylearn.learning.policies import load_policy  # noqa: E402
 
 DTW_DEMOS = (2, 11)
-VIOLATION_TOL = 1e-5  # latent distance increase counted as a violation (float32 noise is ~1e-7)
+VIOLATION_TOL = 1e-5  # relative latent distance increase counted as a violation (float32 noise is ~1e-7): relative, so
+#                       the great-circle angle (radians) and the squared Euclidean distance (any scale) are counted alike
 PATH_EVERY = 4  # poses kept in paths.npz
 CHECK_STARTS = 3  # starts compared with the course's rollout()
 COLORS = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2", "#ec4647"]  # categorical, in order
@@ -158,7 +159,7 @@ def violations(latent: np.ndarray, paths: np.ndarray, goal: np.ndarray) -> np.nd
     q = paths[:, :-1, 3:7]
     rot = np.rad2deg(2 * np.arccos(np.clip(np.abs(np.nan_to_num(q) @ goal[3:7]), 0, 1)))
     outside = ~((pos <= ec.REGION_POS_M) & (rot <= ec.REGION_ROT_DEG))
-    grows = np.diff(latent, axis=1) > VIOLATION_TOL
+    grows = np.diff(latent, axis=1) > VIOLATION_TOL * np.abs(latent[:, :-1])
     return np.sum(grows & outside & np.isfinite(latent[:, 1:]), axis=1)
 
 
@@ -279,6 +280,20 @@ def plot_dtw(out: Path, names, dtw_rows, episodes, goal):
     plt.close(fig)
 
 
+def replot(out: Path):
+    """The plots again from a saved results.json (to change how they look without running the rollouts again)."""
+    res = json.loads((out / "results.json").read_text())
+    names = list(res["policies"])
+    puma_names = [n for n in names if "latent_metric" in res["policies"][n]]
+    goal = np.asarray(res["goal"])
+    episodes = load_dataset(ec.ROOT / res["dataset"])
+    plot_heatmaps(out, names, res["cells"], res["grid"], puma_names)
+    plot_convergence_time(out, names, res["rollouts"], res["settings"]["duration_s"])
+    if all("path" in r for rs in res["dtw"].values() for r in rs):
+        plot_dtw(out, names, res["dtw"], episodes, goal)
+    print(f"Redrew the plots in {out}")
+
+
 # ----------------------------------------------------------------------------------------------------- main
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -286,9 +301,12 @@ def main():
     parser.add_argument("--starts", type=Path, default=ec.STARTS)
     parser.add_argument("--duration", type=float, default=60.0, help="rollout length (s)")
     parser.add_argument("--out", type=Path, default=Path("results/offline"))
+    parser.add_argument("--replot", action="store_true", help="only redraw the plots from --out's results.json")
     args = parser.parse_args()
     out = args.out if args.out.is_absolute() else ec.ROOT / args.out
     out.mkdir(parents=True, exist_ok=True)
+    if args.replot:
+        return replot(out)
 
     policies = ec.parse_policies(args.policy)
     starts_file = ec.load_starts(args.starts)
@@ -379,7 +397,7 @@ def main():
                            "q_start": s["q_left"], "distance_m": s["distance_m"], "rotation_deg": s["rotation_deg"],
                            "cell": s["cell"], "cell_label": s["cell_label"], "sim": s["sim"]} for s in starts],
                "cells": cells, "rollouts": rows,
-               "dtw": {n: [{k: v for k, v in r.items() if k != "path"} for r in rs] for n, rs in dtw_rows.items()}}
+               "dtw": dtw_rows}  # with each rollout's path, so --replot can redraw dtw.png
     (out / "results.json").write_text(json.dumps(results, indent=1))
     np.savez_compressed(out / "paths.npz", **paths_out)
     with open(out / "rollouts.csv", "w", newline="") as f:

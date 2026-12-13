@@ -200,7 +200,11 @@ class DynamicalSystem():
 
 
 class MyPolicy(nn.Module):
-    def __init__(self, input_dim: int, output_dim: int, features=None):
+    def __init__(self, input_dim: int, output_dim: int, features=None, latent_space_dim: int = latent_space_dim,
+                 triplet_type: str = triplet_type, triplet_margin: float = triplet_margin,
+                 imitation_loss_weight: float = imitation_loss_weight,
+                 stabilization_loss_weight: float = stabilization_loss_weight,
+                 imitation_window_size: int = imitation_window_size):
         """
         Description
         -----------
@@ -221,6 +225,12 @@ class MyPolicy(nn.Module):
         """
         super().__init__()
         self.slices = feature_slices(features) if features else {}
+        # The settings the sensitivity analysis varies (defaults: the values at the top of this file; set them under
+        # policy: in project.yaml). Saved with the checkpoint, so load_policy rebuilds the policy with them
+        self.config = {"latent_space_dim": latent_space_dim, "triplet_type": triplet_type, "triplet_margin": triplet_margin,
+                       "imitation_loss_weight": imitation_loss_weight,
+                       "stabilization_loss_weight": stabilization_loss_weight,
+                       "imitation_window_size": imitation_window_size}
 
         # Settings used by the losses (PUMA's StableImitation.__init__ reads them from its params)
         self.dim_manifold = manifold_dimensions

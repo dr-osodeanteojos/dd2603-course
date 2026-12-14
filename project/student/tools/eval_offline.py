@@ -89,7 +89,10 @@ class Batched:
         with torch.no_grad():
             if self.snmode:  # its projected field, and V as the distance to the goal
                 x = self.policy.pose(torch.as_tensor(Z, dtype=torch.float32))
-                return self.policy.output(x).cpu().numpy(), self.policy.V(x, self.policy.goal).cpu().numpy()
+                out = self.policy.output(x).detach()
+                if getattr(self.policy, "discrete_safeguard", False):
+                    out = self.policy.safeguard(x, out)
+                return out.cpu().numpy(), self.policy.V(x, self.policy.goal).cpu().numpy()
             if self.puma:
                 from puma_policy import project_to_manifold
                 x = project_to_manifold(torch.as_tensor(Z, dtype=torch.float32, device=self.policy.device))
@@ -422,6 +425,9 @@ def main():
     def pct(x):
         return "-" if x is None else f"{x:.0%}"
 
+    def pct1(x):  # the violation columns: one decimal, so 99.6% does not show as 100%
+        return "-" if x is None else f"{x:.1%}"
+
     def sec(x):
         return "-" if x is None else f"{x:.1f}"
 
@@ -435,15 +441,15 @@ def main():
         o = notes[n]["overall"]
         d = " / ".join("-" if r["dtw_m"] is None else f"{r['dtw_m'] * 100:.1f}" for r in dtw_rows[n])
         lines.append(f"| {n} | {pct(o['converged'])} | {sec(o['convergence_time_median_s'])} / "
-                     f"{sec(o['convergence_time_max_s'])} | {pct(o.get('violation_free'))} | "
-                     f"{pct(o.get('violation_rate_mean'))} | {d} |")
+                     f"{sec(o['convergence_time_max_s'])} | {pct1(o.get('violation_free'))} | "
+                     f"{pct1(o.get('violation_rate_mean'))} | {d} |")
     for n in names:
         lines += [f"\n## {n} per cell\n", "| Cell | Converged | Conv. time median / max (s) | Violation free | Mean violation rate |",
                   "| --- | --- | --- | --- | --- |"]
         for c in cells[n]:
             lines.append(f"| {c['cell_label']} | {pct(c['converged'])} | "
-                         f"{sec(c['convergence_time_median_s'])} / {sec(c['convergence_time_max_s'])} | {pct(c.get('violation_free'))} | "
-                         f"{pct(c.get('violation_rate_mean'))} |")
+                         f"{sec(c['convergence_time_median_s'])} / {sec(c['convergence_time_max_s'])} | {pct1(c.get('violation_free'))} | "
+                         f"{pct1(c.get('violation_rate_mean'))} |")
     lines += ["\n## Notes\n",
               "- Converged: inside the region and stopped (last 1 s under 2 mm/s and 0.5 deg/s). Convergence time: when it "
               "entered the region for good.",

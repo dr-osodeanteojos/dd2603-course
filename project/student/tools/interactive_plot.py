@@ -11,6 +11,7 @@ the keys. Mouse: drag to turn, scroll to zoom, right-drag to move.
 
     python student/tools/interactive_plot.py                              # demos, starts, robot and scene
     python student/tools/interactive_plot.py --results results/offline    # plus the rollouts of an eval_offline.py run
+    python student/tools/interactive_plot.py --sim results/sim            # plus the simulator runs of eval_sim.py (by outcome)
 
 Writes <results>/interactive.html, or results/interactive.html without --results.
 """
@@ -32,6 +33,10 @@ ROOT = Path(__file__).resolve().parents[2]
 FEATURE = "left.ee.pose"
 OUTCOME_COLORS = {"converged": "#2ca02c", "did not converge": "#ff7f0e", "diverged": "#000000"}  # eval_offline.py's outcomes
 POLICY_KEYS = ("q", "w", "e", "r")
+SIM_KEYS = ("z", "x", "c", "v")
+# eval_sim.py runs, by how they ended
+SIM_COLORS = {"rod inside": "#2ca02c", "released, rod lost": "#ff7f0e", "timed out": "#9467bd", "safety stop": "#d62728",
+              "other": "#7f7f7f"}
 MAX_FRAMES = 90
 
 
@@ -134,8 +139,50 @@ def rollout_animation(drawing: Drawing, path: np.ndarray, q0, anchor: dict, labe
     return {"label": label, "group": group, "info": info, "path": joined([view[:, :3]]), "frames": frames}
 
 
+def sim_kind(r: dict) -> str:
+    e = r.get("ended", "").lower()
+    if r.get("rod_inside"):
+        return "rod inside"
+    return ("released, rod lost" if "released" in e else "timed out" if "timed out" in e else
+            "safety stop" if "safety" in e else "other")
+
+
+def sim_log(run: str) -> dict | None:
+    """A simulator run's log (logs/PolicyController/run_<k>): hand path, joints, gripper command, times."""
+    import h5py
+    d = ROOT / run
+    if not (d / FEATURE / "data.h5").exists():
+        return None
+    out = {}
+    for key, feature in (("pose", FEATURE), ("q", "left.arm.joints.position"), ("grip", "left.commands.gripper")):
+        if (d / feature / "data.h5").exists():
+            with h5py.File(d / feature / "data.h5", "r") as f:
+                out[key], out[key + "_t"] = np.asarray(f["data"]), np.asarray(f["timestamps"]) / 1e6
+    g = out.get("grip")
+    closed = np.flatnonzero(g[:, 0] > 0.5) if g is not None else []
+    out["release_t"] = (out["grip_t"][closed[-1] + 1] if len(closed) and closed[-1] + 1 < len(g) else None)
+    return out
+
+
+def sim_animation(drawing: Drawing, anchor: dict, log: dict, label: str, group: str, info: str) -> dict:
+    """The robot as the simulator logged it (its joint positions)."""
+    scene = drawing.scene
+    scene.set_fixed(anchor)
+    qs, tq, t0 = log["q"], log["q_t"], log["pose_t"][0]
+    idx = np.unique(np.linspace(0, len(qs) - 1, min(MAX_FRAMES, len(qs))).astype(int))
+    frames = []
+    for k in idx:
+        scene.set_q(qs[k])
+        f = drawing.frame()
+        released = log["release_t"] is not None and tq[k] >= log["release_t"]
+        f["t"], f["status"] = round(float(tq[k] - t0), 2), "gripper open: the rod was released" if released else ""
+        frames.append(f)
+    return {"label": label, "group": group, "info": info, "path": joined([log["pose"][:, :3]]), "frames": frames}
+
+
 # ----------------------------------------------------------------------------------------------------- page
-def build(out_html: Path, results_dir: Path | None = None, n_puma_samples: int = 300, seed: int = 0) -> Path:
+def build(out_html: Path, results_dir: Path | None = None, n_puma_samples: int = 300, seed: int = 0,
+          sim_dir: Path | None = None) -> Path:
     import plotly.graph_objects as go
 
     traces, groups = [], {}
@@ -289,11 +336,60 @@ def build(out_html: Path, results_dir: Path | None = None, n_puma_samples: int =
                                                     f"{name}: {kind}", info, dt))
         print(f"{len(animations)} trajectories to play")
 
+    # Simulator runs (eval_sim.py) ---------------------------------------------------------------------------
+    sim_starts = []
+    if sim_dir is not None:
+        from eval_common import load_starts
+        runs = json.loads((sim_dir / "runs.json").read_text())
+        by_id = {s["id"]: s for s in load_starts()["starts"]}
+        anchor = episodes[train_ids[0]]
+        for n_i, (name, rs) in enumerate(runs.items()):
+            label = f"Simulator: {name} (start: dot, release: x)"
+            for kind, color in SIM_COLORS.items():
+                picked = [(int(sid), r) for sid, r in rs.items() if sim_kind(r) == kind]
+                if not picked:
+                    continue
+                segs, text, S, R, rtext = [], [], [], [], []
+                for sid, r in picked:
+                    log = sim_log(r.get("run", ""))
+                    pose = np.asarray(by_id[sid]["pose"])
+                    S.append(pose[:3]); sim_starts.append(pose[:3])
+                    err = ("" if r.get("final_pos_error_m") is None else
+                           f", ends {r['final_pos_error_m'] * 100:.1f} cm / {r['final_rot_error_deg']:.1f} deg from the goal")
+                    tip = f"{name} #{sid}: {kind}{err}"
+                    if log is None:
+                        continue
+                    segs.append(log["pose"][:, :3]); text += [tip] * len(log["pose"]) + [None]
+                    if log["release_t"] is not None:
+                        k = min(np.searchsorted(log["pose_t"], log["release_t"]), len(log["pose"]) - 1)
+                        R.append(log["pose"][k, :3])
+                        rtext.append(f"{name} #{sid}: gripper opened here, "
+                                     f"{np.linalg.norm(log['pose'][k, :3] - goal[:3]) * 100:.1f} cm from the goal")
+                    if "q" in log:
+                        animations.append(sim_animation(drawing, anchor, log, f"{name} #{sid}: {kind}",
+                                                        f"Simulator: {name}", tip + f" ({r.get('ended', '')})"))
+                key = SIM_KEYS[n_i % 4]
+                xs, ys, zs = joined(segs)
+                add(go.Scatter3d(x=xs, y=ys, z=zs, mode="lines", line=dict(color=color, width=3), opacity=0.7, text=text,
+                                 hoverinfo="text"), key, label, visible=False)
+                S = np.array(S)
+                add(go.Scatter3d(x=r3(S[:, 0]), y=r3(S[:, 1]), z=r3(S[:, 2]), mode="markers",
+                                 marker=dict(size=6, color=color, line=dict(color="black", width=1)),
+                                 text=[f"{name} #{sid}: {kind}" for sid, _ in picked], hoverinfo="text"), key, label, visible=False)
+                if R:
+                    R = np.array(R)
+                    add(go.Scatter3d(x=r3(R[:, 0]), y=r3(R[:, 1]), z=r3(R[:, 2]), mode="markers",
+                                     marker=dict(size=5, color=color, symbol="x"), text=rtext, hoverinfo="text"),
+                        key, label, visible=False)
+        print(f"{len(animations)} trajectories to play (with the simulator runs)")
+
     # Figure and page --------------------------------------------------------------------------------------------
     fig = go.Figure(data=traces)
     pts = np.vstack([np.zeros(3), centre - half, centre + half, np.array([0.3, -0.35, 1.45])])
     if results is not None:
         pts = np.vstack([pts, S[:, :3]])
+    if sim_starts:
+        pts = np.vstack([pts, np.array(sim_starts)])
     lo, hi = pts.min(0) - 0.15, pts.max(0) + 0.15
     lo[2] = 0.0
     fig.update_layout(scene=dict(xaxis=dict(title="x (m)", range=[lo[0], hi[0]]), yaxis=dict(title="y (m)", range=[lo[1], hi[1]]),
@@ -302,7 +398,7 @@ def build(out_html: Path, results_dir: Path | None = None, n_puma_samples: int =
                                  camera=dict(eye=dict(x=1.3, y=-1.2, z=0.7))),
                       margin=dict(l=0, r=0, t=0, b=0), uirevision="keep")
     plot_html = fig.to_html(full_html=False, include_plotlyjs=True, div_id="plot", config={"responsive": True, "displaylogo": False})
-    title = f"{dataset}" + (f" — {results_dir.name}" if results is not None else "")
+    title = f"{dataset}" + (f" — {results_dir.name}" if results is not None else "") + (" — simulator runs" if sim_dir else "")
     data = {"groups": [{"label": k, **v} for k, v in groups.items()], "ids": {"arm": arm_id, "rod": rod_id, "hand": hand_id, "sel": sel_id},
             "anims": animations, "camera": {"eye": {"x": 1.3, "y": -1.2, "z": 0.7}}}
     out_html.parent.mkdir(parents=True, exist_ok=True)
@@ -438,10 +534,12 @@ def main():
     parser.add_argument("--results", type=Path, default=None, help="an eval_offline.py output folder (results.json, paths.npz)")
     parser.add_argument("--out", type=Path, default=None, help="HTML file (default: <results>/interactive.html or results/interactive.html)")
     parser.add_argument("--puma-samples", type=int, default=300, help="PUMA's sampled points drawn (its batch size: 300)")
+    parser.add_argument("--sim", type=Path, default=None, help="an eval_sim.py output folder (runs.json): its runs, by outcome")
     args = parser.parse_args()
     results = args.results if args.results is None or args.results.is_absolute() else ROOT / args.results
-    out = args.out or ((results or ROOT / "results") / "interactive.html")
-    build(out if out.is_absolute() else ROOT / out, results, args.puma_samples)
+    sim = args.sim if args.sim is None or args.sim.is_absolute() else ROOT / args.sim
+    out = args.out or ((sim or results or ROOT / "results") / "interactive.html")
+    build(out if out.is_absolute() else ROOT / out, results, args.puma_samples, sim_dir=sim)
 
 
 if __name__ == "__main__":

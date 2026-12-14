@@ -61,8 +61,11 @@ class Batched:
         if self.inputs != [ec.FEATURE]:
             raise SystemExit(f"Offline rollouts need {ec.FEATURE} as the only input, not {self.inputs}")
         self.velocity = next(f for f in self.outputs if f.endswith("commands.arm.ee.velocity"))
-        self.puma = hasattr(self.policy, "encoder") and hasattr(self.policy, "decoder_dx")
-        if self.puma:
+        self.snmode = hasattr(self.policy, "V") and hasattr(self.policy, "lie_gradient")
+        self.puma = self.snmode or (hasattr(self.policy, "encoder") and hasattr(self.policy, "decoder_dx"))  # has a V
+        if self.snmode:
+            self.metric_name = "sNMODE's V"
+        elif self.puma:
             from puma.agent.utils.ranking_losses import TripletLoss, great_circle_distance
             if isinstance(self.policy.triplet_loss, TripletLoss):
                 self.metric_name = "squared Euclidean"
@@ -84,6 +87,9 @@ class Batched:
     def predict(self, Z: np.ndarray):
         """Policy outputs (N, output_dim) and, for PUMA, the latent distances to the goal (N,)."""
         with torch.no_grad():
+            if self.snmode:  # its projected field, and V as the distance to the goal
+                x = self.policy.pose(torch.as_tensor(Z, dtype=torch.float32))
+                return self.policy.output(x).cpu().numpy(), self.policy.V(x, self.policy.goal).cpu().numpy()
             if self.puma:
                 from puma_policy import project_to_manifold
                 x = project_to_manifold(torch.as_tensor(Z, dtype=torch.float32, device=self.policy.device))

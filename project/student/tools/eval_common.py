@@ -75,6 +75,7 @@ def convergence(path: np.ndarray, goal: np.ndarray, dt) -> dict:
     entered = 0 if len(outside) == 0 else (outside[-1] + 1 if outside[-1] + 1 < len(path) else None)
     return {"converged": bool(inside[-1] and stopped), "diverged": False, "inside": bool(inside[-1]), "stopped": stopped,
             "convergence_time_s": float(t[entered]) if inside[-1] and stopped and entered is not None else None,
+            "reached_time_s": float(t[entered]) if inside[-1] and entered is not None else None,
             "final_pos_error_m": float(pos_err[-1]), "final_rot_error_deg": float(rot_err[-1])}
 
 

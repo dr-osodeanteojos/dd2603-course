@@ -29,7 +29,7 @@ the policy (controller, joint limits, safety stops, physics, the rod's fall): te
 | --- | --- | --- | --- |
 | Task | Rod inside | simulator | The course's test on the rod's final pose (rod tip inside the container). Failed runs with their reason. |
 | Imitation | DTW | offline | Path distance to the validation demo, from its start, with time aligned (a slower or faster rollout is not penalised). |
-| Stability | Converged | both | Ends inside the region of convergence, 1 cm and 5 deg around the goal, and has stopped moving. Offline within 60 s; in the simulator within the run's time limit. |
+| Stability | Converged | both | Offline: ends inside the region of convergence, 1 cm and 5 deg around the goal, and has stopped moving, within 60 s. Simulator: entered the region and stayed in it until the run ended (no stopped test: the run ends 3 s after the gripper opens, often before the hand has settled). |
 | Stability | Convergence time | both | Time until it enters the region and stays: median and max. |
 | Stability | Violation rate | offline | Share of starts whose rollout has at least one step (outside the region) where the latent distance to the goal grows (PUMA's stability condition; 0 by construction with a hard constraint). |
 

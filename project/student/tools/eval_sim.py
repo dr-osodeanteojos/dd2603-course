@@ -7,8 +7,9 @@ by small/medium/large rotation, the 4 most different starts of each); --per-cell
 Per run:
 
     rod inside        the course's test (scripts/evaluate_sim.py's task_result) on where the simulator has the rod at the end
-    converged         the logged hand path ends inside the region of convergence (1 cm and 5 deg around the goal) and had
-                      stopped moving (its last 1 s), within the run's time limit (25 s)
+    converged         the logged hand path entered the region of convergence (1 cm and 5 deg around the goal) and stayed
+                      in it until the run ended. Unlike offline, no "stopped moving" test: run_policy.py ends a run 3 s
+                      after the gripper opens, often before the hand has fully settled
     convergence time  when the hand entered the region for good (s)
     ended             why the run stopped (run_policy.py: released the rod, stopped moving, timed out; or a safety stop)
 
@@ -118,7 +119,7 @@ def one_run(checkpoint: str, demo: int, goal: np.ndarray, duration: float, speed
     ended = meta.get("ended") or getattr(controller, "stop_reason", None) or "unknown"
     if "ctrl+c" in ended.lower():
         raise Interrupted
-    out = {**result, **ec.convergence(path, goal, t), "ended": ended, "duration_s": float(t[-1] - t[0]) if len(t) else 0.0,
+    out = {**result, **sim_convergence(path, goal, t), "ended": ended, "duration_s": float(t[-1] - t[0]) if len(t) else 0.0,
            "run": str(run.relative_to(ec.ROOT)) if run.is_relative_to(ec.ROOT) else str(run)}
     return out
 
@@ -156,6 +157,22 @@ def ended_kind(ended: str) -> str:
     return "other"
 
 
+def sim_convergence(path: np.ndarray, goal: np.ndarray, t) -> dict:
+    """ec.convergence, with converged = reached the region and stayed in it until the run ended (no stopped test)."""
+    c = ec.convergence(path, goal, t)
+    return {**c, "converged": c["inside"], "convergence_time_s": c["reached_time_s"]}
+
+
+def rescore(r: dict, goal: np.ndarray) -> dict:
+    """A run saved before sim_convergence: its convergence again, from its log (left unchanged without one)."""
+    log = ec.ROOT / r.get("run", "") / ec.FEATURE / "data.h5"
+    if "reached_time_s" in r or not r.get("run") or not log.exists():
+        return r
+    with h5py.File(log, "r") as f:
+        path, t = np.asarray(f["data"]), np.asarray(f["timestamps"]) / 1e6
+    return {**r, **sim_convergence(path, goal, t)}
+
+
 # ----------------------------------------------------------------------------------------------------- summary
 def summarise(rows: list[dict]) -> dict:
     n = len(rows)
@@ -170,7 +187,11 @@ def summarise(rows: list[dict]) -> dict:
             "convergence_time_max_s": float(np.max(times)) if times else None, "ended": kinds}
 
 
-def report(runs: dict, sim: list[dict], names: list[str], starts_file: dict):
+def report(runs: dict, sim: list[dict], names: list[str], starts_file: dict, goal: np.ndarray):
+    rescored = {n: {s: rescore(r, goal) for s, r in rs.items()} for n, rs in runs.items()}
+    if rescored != runs:  # runs saved before sim_convergence: kept with the new convergence, for the other tools too
+        (OUT / "runs.json").write_text(json.dumps(rescored, indent=1))
+    runs = rescored
     names = [n for n in names if n in runs] + [n for n in runs if n not in names]
     pct = lambda x: "-" if x is None else f"{x:.0%}"  # noqa: E731
     sec = lambda x: "-" if x is None else f"{x:.1f}"  # noqa: E731
@@ -270,7 +291,7 @@ def main():
     runs_file = OUT / "runs.json"
     runs = json.loads(runs_file.read_text()) if runs_file.exists() else {}
     if args.report:
-        report(runs, sim, list(policies), starts_file)
+        report(runs, sim, list(policies), starts_file, goal)
         return
     if args.check_starts:
         bad = check_starts(sim)
@@ -304,7 +325,7 @@ def main():
         runs_file.write_text(json.dumps(runs, indent=1))
         print(f"Result: rod {'inside' if result.get('rod_inside') else 'NOT inside'}, "
               f"{'converged' if result.get('converged') else 'not converged'}, ended: {result.get('ended')}")
-    report(runs, sim, list(policies), starts_file)
+    report(runs, sim, list(policies), starts_file, goal)
 
 
 if __name__ == "__main__":

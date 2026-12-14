@@ -15,7 +15,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from rbylearn.learning.policies import feature_slices
-from puma.agent.utils.ranking_losses import TripletLoss, TripletAngleLoss, TripletAngleLossSquared
+from puma.agent.utils.ranking_losses import TripletLoss, TripletAngleLoss, TripletAngleLossSquared, great_circle_distance
 
 # Parameter Defintion for R3S3
 """ General parameters """
@@ -42,6 +42,11 @@ gripper_noise_rotation_std_deg: float = 3.0  # deg per axis, the same for the or
 imitation_window_size: int = 15  # imitation window size
 stabilization_window_size: int = 2  # stability window size
 triplet_margin: float = 1e-8  # triplet loss margin
+decoder_input_norm: bool = True  # PUMA's LayerNorm at the decoder input; it removes 2 latent DOF (False: latent >= 7 is enough)
+
+""" Hard constraint (at prediction only, the training is PUMA's) """
+projection_alpha: float = None  # None: off. Else project [v, w] so that V = latent distance to the goal decreases,
+#                                 dV/dt <= -alpha V (1/s), as sNMODE's stabilised field
 
 """ Data """
 # The demos are those of student/project.yaml's dataset, as they are. To train on demos that all end at the goal, use the
@@ -204,7 +209,8 @@ class MyPolicy(nn.Module):
                  triplet_type: str = triplet_type, triplet_margin: float = triplet_margin,
                  imitation_loss_weight: float = imitation_loss_weight,
                  stabilization_loss_weight: float = stabilization_loss_weight,
-                 imitation_window_size: int = imitation_window_size):
+                 imitation_window_size: int = imitation_window_size, decoder_input_norm: bool = decoder_input_norm,
+                 projection_alpha: float = projection_alpha):
         """
         Description
         -----------
@@ -230,7 +236,10 @@ class MyPolicy(nn.Module):
         self.config = {"latent_space_dim": latent_space_dim, "triplet_type": triplet_type, "triplet_margin": triplet_margin,
                        "imitation_loss_weight": imitation_loss_weight,
                        "stabilization_loss_weight": stabilization_loss_weight,
-                       "imitation_window_size": imitation_window_size}
+                       "imitation_window_size": imitation_window_size, "decoder_input_norm": decoder_input_norm,
+                       "projection_alpha": projection_alpha}
+        self.triplet_type = triplet_type
+        self.projection_alpha = projection_alpha
 
         # Settings used by the losses (PUMA's StableImitation.__init__ reads them from its params)
         self.dim_manifold = manifold_dimensions
@@ -272,7 +281,7 @@ class MyPolicy(nn.Module):
         self.encoder3 = torch.nn.Linear(neurons_hidden_layers, latent_space_dim)  # PUMA: neurons_hidden_layers (only works when both are equal)
 
         # Initialize normalization latent space before feeding it to phi
-        self.norm_de_dx0 = torch.nn.LayerNorm(latent_space_dim)
+        self.norm_de_dx0 = torch.nn.LayerNorm(latent_space_dim) if decoder_input_norm else torch.nn.Identity()
 
         # Initialize dynamical system decoder layers: phi
         self.decoder1_dx = torch.nn.Linear(latent_space_dim, neurons_hidden_layers)
@@ -334,6 +343,41 @@ class MyPolicy(nn.Module):
         # Decoder dx layer 3
         de_3 = self.decoder3_dx(de_2)
         return de_3
+
+    def lyapunov(self, x_t):
+        """
+        V(x): the latent distance to the latent goal, with the stability loss's metric (great-circle angle, or squared
+        Euclidean)
+        """
+        y_t = self.encoder(x_t)
+        y_goal = self.update_goal_latent_space().expand_as(y_t)
+        if self.triplet_type == 'euclidean':
+            return (y_t - y_goal).pow(2).sum(1)
+        return great_circle_distance(y_goal, y_t)
+
+    def output(self, x_t):
+        """
+        The policy's outputs for (batch, 7) poses on the manifold: phi(psi(x)), with the [v, w] part projected when
+        projection_alpha is set. The projection (sNMODE's stabilised field, with PUMA's V):
+            u <- u - G relu(G.u + alpha V) / |G|^2,   G = dV/du (V's rate of change per unit of normalised [v, w])
+        so dV/dt = G.u <= -alpha V after it. Where G vanishes (V's minima, e.g. at the goal) it is left as is.
+        """
+        out = self.decoder_dx(self.encoder(x_t))
+        if self.projection_alpha is None:
+            return out
+        with torch.enable_grad():
+            x_t = x_t.detach()
+            u = torch.zeros(len(x_t), 6, device=self.device, requires_grad=True)
+            x_next, _ = self.init_dynamical_system(x_t).integrate_1st_order(x_t, u * self.vel_scale)
+            V_next = self.lyapunov(x_next)
+            G = torch.autograd.grad(V_next.sum(), u)[0] / self.dt
+        V = self.lyapunov(x_t).detach()
+        v = out[:, :6]
+        G2 = G.pow(2).sum(1)
+        ok = G2 > 1e-12
+        step = F.relu((G * v).sum(1) + self.projection_alpha * V) / torch.where(ok, G2, torch.ones_like(G2))
+        v = v - torch.where(ok, step, torch.zeros_like(step))[:, None] * G
+        return torch.cat([v, out[:, 6:]], dim=1).detach()
 
     def init_dynamical_system(self, initial_states):
         """
@@ -587,4 +631,4 @@ class MyPolicy(nn.Module):
         # The pose on the manifold (as in the rollouts while training), then phi(psi(x)): the normalised [v, w]
         # (and the gripper command, if output_features has it)
         x_t = project_to_manifold(torch.as_tensor(x, dtype=torch.float32, device=self.device)[None])
-        return self.decoder_dx(self.encoder(x_t))[0].cpu().numpy()
+        return self.output(x_t)[0].cpu().numpy()

@@ -29,7 +29,7 @@ policy:
 
 # 2. Training the policy (python scripts/train.py)
 training:
-  epochs: 1500 # PUMA trains 41k steps; 7860 training rows / batch_size 256 = 31 loss() calls per epoch
+  epochs: 1000 # PUMA trains 41k steps; 7860 training rows / batch_size 256 = 31 loss() calls per epoch
   batch_size: 256 # only sets how many loss() calls an epoch has: PUMA samples its own batches (batch_size in puma_policy.py)
   lr: 0.0001 # PUMA's R3S3 settings
   weight_decay: 0.0
@@ -39,7 +39,7 @@ training:
 
 # 3. Running a trained policy (python scripts/run_policy.py)
 run:
-  checkpoint: policies/{policy_name}/checkpoints/best_bent.pt
+  checkpoint: policies/{policy_name}/checkpoints/best.pt
 
 # 4. Scoring a trained policy in the simulator (python scripts/evaluate_insertion_sim.py)
 evaluate:

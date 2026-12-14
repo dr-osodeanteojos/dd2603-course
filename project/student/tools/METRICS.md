@@ -31,7 +31,8 @@ the policy (controller, joint limits, safety stops, physics, the rod's fall): te
 | Imitation | DTW | offline | Path distance to the validation demo, from its start, with time aligned (a slower or faster rollout is not penalised). |
 | Stability | Converged | both | Offline: ends inside the region of convergence, 1 cm and 5 deg around the goal, and has stopped moving, within 60 s. Simulator: entered the region and stayed in it until the run ended (no stopped test: the run ends 3 s after the gripper opens, often before the hand has settled). |
 | Stability | Convergence time | both | Time until it enters the region and stays: median and max. |
-| Stability | Violation rate | offline | Share of starts whose rollout has at least one step (outside the region) where the latent distance to the goal grows (PUMA's stability condition; 0 by construction with a hard constraint). |
+| Stability | Violation free | offline | Share of starts whose latent distance to the goal never grows on a step outside the region (PUMA's stability condition held all the way; 100% by construction with a hard constraint). |
+| Stability | Mean violation rate | offline | Per start, the share of its steps outside the region where the latent distance grows; averaged over the starts. |
 
 Each metric is reported per grid cell. Offline, converged also means the rod is inside (the goal pose passes the
 course's test). In the simulator, converged but rod not inside points to the task (release, fall); converged offline

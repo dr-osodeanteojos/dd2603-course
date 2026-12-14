@@ -7,9 +7,11 @@ Per start (1000, the 5 x 4 grid of distance and rotation from a demo's start, 50
     converged         ends inside the region of convergence (1 cm and 5 deg around the goal) and has stopped moving
                       (its last 1 s under 2 mm/s and 0.5 deg/s), within --duration (60 s)
     convergence time  when it entered the region for good (s)
-    rod inside        the course's rod test (scripts/evaluate_sim.py) on the final pose: the rod as held, against the container
-    violation         PUMA only: some step outside the region moves the latent state away from the latent goal, with the
+    violation steps   PUMA only: steps outside the region that move the latent state away from the latent goal, with the
                       distance the policy's stability loss uses (great-circle angle, or squared Euclidean)
+
+Reported (PUMA only): violation free (%), the share of starts without a violation step; mean violation rate (%), the
+share of a start's steps outside the region that are violation steps, averaged over the starts.
 
 and per validation demo 2 and 11 (the only demos with a reference to compare to): DTW (mean distance, m, of the
 time-aligned positions) between the rollout from the demo's start, up to its convergence, and the demo bent to the goal.
@@ -87,7 +89,8 @@ class Batched:
                 x = project_to_manifold(torch.as_tensor(Z, dtype=torch.float32, device=self.policy.device))
                 y = self.policy.encoder(x)
                 d = self.metric(self.y_goal.expand(len(y), -1), y)
-                return self.policy.decoder_dx(y).cpu().numpy(), d.cpu().numpy()
+                out = self.policy.output(x) if hasattr(self.policy, "output") else self.policy.decoder_dx(y)
+                return out.cpu().numpy(), d.cpu().numpy()
             if self.batch_ok is None:
                 try:
                     Y = self.policy(torch.as_tensor(Z, dtype=torch.float32)).cpu().numpy()
@@ -153,14 +156,16 @@ def check_against_course(b: Batched, starts: np.ndarray, n_steps: int = 200) -> 
 
 
 # ----------------------------------------------------------------------------------------------------- metrics
-def violations(latent: np.ndarray, paths: np.ndarray, goal: np.ndarray) -> np.ndarray:
-    """Per start, the number of steps (starting outside the region) where the latent distance to the goal grows."""
+def violations(latent: np.ndarray, paths: np.ndarray, goal: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Per start, the number of steps (starting outside the region) where the latent distance to the goal grows, and
+    the number of steps starting outside the region."""
     pos = np.linalg.norm(paths[:, :-1, :3] - goal[:3], axis=2)
     q = paths[:, :-1, 3:7]
     rot = np.rad2deg(2 * np.arccos(np.clip(np.abs(np.nan_to_num(q) @ goal[3:7]), 0, 1)))
     outside = ~((pos <= ec.REGION_POS_M) & (rot <= ec.REGION_ROT_DEG))
     grows = np.diff(latent, axis=1) > VIOLATION_TOL * np.abs(latent[:, :-1])
-    return np.sum(grows & outside & np.isfinite(latent[:, 1:]), axis=1)
+    valid = outside & np.isfinite(latent[:, 1:]) & np.isfinite(latent[:, :-1])
+    return np.sum(grows & valid, axis=1), np.sum(valid, axis=1)
 
 
 def dtw_end(p: np.ndarray, c: dict, dt: float) -> int:
@@ -179,13 +184,12 @@ def cell_summary(rows: list[dict], puma: bool) -> dict:
     times = [r["convergence_time_s"] for r in rows if r["converged"]]
     out = {"n": n,
            "converged": sum(r["converged"] for r in rows) / n,
-           "rod_inside": sum(r["rod_inside"] for r in rows) / n,
-           "converged_and_rod_inside": sum(r["converged"] and r["rod_inside"] for r in rows) / n,
-           "diverged": sum(r["diverged"] for r in rows) / n,
            "convergence_time_median_s": float(np.median(times)) if times else None,
            "convergence_time_max_s": float(np.max(times)) if times else None}
     if puma:
-        out["violation_rate"] = sum(r["violation_steps"] > 0 for r in rows) / n
+        out["violation_free"] = sum(r["violation_steps"] == 0 for r in rows) / n
+        rates = [r["violation_steps"] / r["outside_steps"] for r in rows if r.get("outside_steps")]
+        out["violation_rate_mean"] = float(np.mean(rates)) if rates else None
     return out
 
 
@@ -196,14 +200,14 @@ def plot_heatmaps(out: Path, names, cells, grid, puma_names):
     cmap = LinearSegmentedColormap.from_list("blues", ["#f4f8fd", *BLUES])
     panels = [("converged", "Converged (%)", 100, (0, 100)),
               ("convergence_time_median_s", "Median convergence time (s)", 1, None),
-              ("violation_rate", "Violation rate (%)", 100, (0, 100))]
+              ("violation_free", "Violation free (%)", 100, (0, 100))]
     d_edges, r_edges = grid["distance_cm"], grid["rotation_deg"]
     nd, nr = len(d_edges) - 1, len(r_edges) - 1
     fig, axes = plt.subplots(len(names), 3, figsize=(15, 3.6 * len(names)), squeeze=False)
     for i, name in enumerate(names):
         for j, (key, title, factor, lim) in enumerate(panels):
             ax = axes[i, j]
-            if key == "violation_rate" and name not in puma_names:
+            if key == "violation_free" and name not in puma_names:
                 ax.axis("off")
                 ax.text(0.5, 0.5, "PUMA only", ha="center", va="center", color="#666666")
                 continue
@@ -314,8 +318,6 @@ def main():
     S = np.array([s["pose"] for s in starts])
     dataset = ec.ROOT / starts_file.get("dataset", ec.DATASET)
     episodes = load_dataset(dataset)
-    container = load_dataset(dataset, features=["container.pose"])[0]["container.pose"][-1]  # fixed in this dataset
-    T_rod = ec.rod_in_hand(dataset)
 
     splits = {name: ec.run_split(ckpt) for name, ckpt in policies.items()}
     first = next(iter(splits.values()))
@@ -349,18 +351,16 @@ def main():
         # The grid's starts and the DTW demos' starts in one batch
         demo_S = np.array([episodes[i][ec.FEATURE][0] for i in dtw_demos]).reshape(-1, 7)
         P, L = b.run(np.vstack([S, demo_S]), n_steps)
-        n_viol = violations(L, P, goal) if L is not None else None
+        n_viol, n_out = violations(L, P, goal) if L is not None else (None, None)
 
         rows[name] = []
         for k, s in enumerate(starts):
             c = ec.convergence(P[k], goal, b.dt)
-            final = P[k, -1]
-            rod = ec.rod_check(final, container, T_rod) if np.all(np.isfinite(final)) else \
-                {"rod_inside": False, "rod_clear": False, "rod_tip_offset_m": None}
-            outcome = "diverged" if c["diverged"] else ("converged" if c["converged"] else "did not converge")
+            outcome = "converged" if c["converged"] else "did not converge"
             rows[name].append({"start": s["id"], "cell": s["cell"], "cell_label": s["cell_label"], "outcome": outcome,
-                               "success": c["converged"], **c, **rod,
-                               **({"violation_steps": int(n_viol[k])} if n_viol is not None else {})})
+                               "success": c["converged"], **c,
+                               **({"violation_steps": int(n_viol[k]), "outside_steps": int(n_out[k])}
+                                  if n_viol is not None else {})})
         dtw_rows[name] = []
         for j, i in enumerate(dtw_demos):
             p = P[len(S) + j]
@@ -381,8 +381,8 @@ def main():
                        **({"latent_metric": b.metric_name} if b.puma else {}),
                        "overall": cell_summary(rows[name], b.puma), "seconds": round(time.time() - t0, 1)}
         o = notes[name]["overall"]
-        print(f"{name}: converged {o['converged']:.1%}, rod inside {o['rod_inside']:.1%}"
-              + (f", violations {o['violation_rate']:.1%}" if b.puma else "") + f" ({notes[name]['seconds']} s)")
+        print(f"{name}: converged {o['converged']:.1%}"
+              + (f", violation free {o['violation_free']:.1%}" if b.puma else "") + f" ({notes[name]['seconds']} s)")
 
     # Outputs -----------------------------------------------------------------------------------------------------
     names = list(policies)
@@ -402,7 +402,7 @@ def main():
     np.savez_compressed(out / "paths.npz", **paths_out)
     with open(out / "rollouts.csv", "w", newline="") as f:
         keys = ["policy", "start", "cell_label", "outcome", "converged", "convergence_time_s", "final_pos_error_m",
-                "final_rot_error_deg", "rod_inside", "rod_clear", "rod_tip_offset_m", "violation_steps"]
+                "final_rot_error_deg", "violation_steps", "outside_steps"]
         w = csv.DictWriter(f, keys, extrasaction="ignore")
         w.writeheader()
         for n in names:
@@ -422,21 +422,22 @@ def main():
     lines = [f"# Offline evaluation\n",
              f"{len(starts)} starts ({args.starts.name}), {args.duration:g} s rollouts, goal = mean of the training demos' "
              f"last poses, region {ec.REGION_POS_M * 100:g} cm / {ec.REGION_ROT_DEG:g} deg.\n",
-             "## Overall\n", "| Policy | Converged | Rod inside (final pose) | Converged and rod inside | Diverged | "
-             "Conv. time median / max (s) | Violation rate | DTW demo " + " / ".join(map(str, dtw_demos)) + " (cm) |",
-             "| --- | --- | --- | --- | --- | --- | --- | --- |"]
+             "## Overall\n", "| Policy | Converged | Conv. time median / max (s) | Violation free | Mean violation rate | DTW demo "
+             + " / ".join(map(str, dtw_demos)) + " (cm) |",
+             "| --- | --- | --- | --- | --- | --- |"]
     for n in names:
         o = notes[n]["overall"]
         d = " / ".join("-" if r["dtw_m"] is None else f"{r['dtw_m'] * 100:.1f}" for r in dtw_rows[n])
-        lines.append(f"| {n} | {pct(o['converged'])} | {pct(o['rod_inside'])} | {pct(o['converged_and_rod_inside'])} | "
-                     f"{pct(o['diverged'])} | {sec(o['convergence_time_median_s'])} / {sec(o['convergence_time_max_s'])} | "
-                     f"{pct(o.get('violation_rate'))} | {d} |")
+        lines.append(f"| {n} | {pct(o['converged'])} | {sec(o['convergence_time_median_s'])} / "
+                     f"{sec(o['convergence_time_max_s'])} | {pct(o.get('violation_free'))} | "
+                     f"{pct(o.get('violation_rate_mean'))} | {d} |")
     for n in names:
-        lines += [f"\n## {n} per cell\n", "| Cell | Converged | Rod inside | Conv. time median / max (s) | Violation rate |",
+        lines += [f"\n## {n} per cell\n", "| Cell | Converged | Conv. time median / max (s) | Violation free | Mean violation rate |",
                   "| --- | --- | --- | --- | --- |"]
         for c in cells[n]:
-            lines.append(f"| {c['cell_label']} | {pct(c['converged'])} | {pct(c['rod_inside'])} | "
-                         f"{sec(c['convergence_time_median_s'])} / {sec(c['convergence_time_max_s'])} | {pct(c.get('violation_rate'))} |")
+            lines.append(f"| {c['cell_label']} | {pct(c['converged'])} | "
+                         f"{sec(c['convergence_time_median_s'])} / {sec(c['convergence_time_max_s'])} | {pct(c.get('violation_free'))} | "
+                         f"{pct(c.get('violation_rate_mean'))} |")
     lines += ["\n## Notes\n",
               "- Converged: inside the region and stopped (last 1 s under 2 mm/s and 0.5 deg/s). Convergence time: when it "
               "entered the region for good.",

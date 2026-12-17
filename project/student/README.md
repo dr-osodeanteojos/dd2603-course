@@ -24,7 +24,7 @@ student/
 └── tools/
     ├── common/            shared helpers (paths, default checkpoints, robot scene)
     ├── data/              bent demos and evaluation starts
-    ├── evaluation/        offline, simulator, collisions and joint limits
+    ├── evaluation/        offline, simulator, collisions and joint limits; METRICS.md: the metrics
     ├── experiments/       PUMA sensitivity analysis
     └── visualization/     presentation figures and video
 ```

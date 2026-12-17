@@ -12,7 +12,7 @@ policy:
   execute_steps: 1
 
 training:
-  epochs: 1500
+  epochs: 1000
   batch_size: 256
   lr: 0.0001
   weight_decay: 0.0

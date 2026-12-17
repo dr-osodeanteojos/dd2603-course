@@ -5,6 +5,7 @@ policy_name: policy_baseline_bent
 
 policy:
   type: student/example_policy.py:ExamplePolicy
+  hidden: [64]
   input_features: [left.ee.pose]
   embedding_dim: 3
   output_features: [left.commands.arm.ee.velocity, left.commands.gripper]
@@ -12,10 +13,10 @@ policy:
   execute_steps: 1
 
 training:
-  epochs: 1500
+  epochs: 1000
   batch_size: 256
-  lr: 0.0001
-  weight_decay: 0.0
+  lr: 0.001
+  weight_decay: 0.0001
   seed: 0
   checkpoint_every: 50
   rollout_every: 10

@@ -32,9 +32,6 @@ rehu_d: float = 1.0  # d of the smoothed ReLU in V
 window_size: int = 20  # poses per demo window (sNMODE's multiple-shooting segment)
 window_batch: int = 128  # demo windows per loss() call
 stage_shares: tuple = (0.5, 0.2, 0.3)  # share of the training's loss() calls for stages 1, 2 and 3
-discrete_safeguard: bool = True  # at prediction: shorten [v, w] until the real 0.05 s step decreases V (not in sNMODE)
-sign_invariant_v: bool = True  # V = min over q and -q, so it does not jump where the course flips q (not in sNMODE)
-projection_floor: float = 1e-12  # floor of |grad V|^2 in the projection (sNMODE: 1e-6, too large for our V's scale)
 
 POSE = "left.ee.pose"
 VELOCITY = "left.commands.arm.ee.velocity"
@@ -176,19 +173,12 @@ class MKLyapunovFunction(nn.Module):
     """V(x) = rehu(C(F(x)) - C(F(x0))) + eps d(x, x0)^2 (snmode/models/lyapunov.py: MKLyapunovFunction and
     PositiveDefinite)."""
 
-    def __init__(self, input_dim=7, hidden_dim=100, hidden_layers=3, eps=0.01, d=1.0, sign_invariant=True):
+    def __init__(self, input_dim=7, hidden_dim=100, hidden_layers=3, eps=0.01, d=1.0):
         super().__init__()
         self.func = nn.Sequential(InvertibleMLP(input_dim, hidden_dim, hidden_layers), ICNN(input_dim, 1, hidden_dim, hidden_layers))
-        self.eps, self.d, self.sign_invariant = eps, d, sign_invariant
+        self.eps, self.d = eps, d
 
     def forward(self, x, x0):  # ADAPTED: the goal x0 is an argument (a buffer of the policy, set from the demos)
-        # ADAPTED: min over q and -q (the same rotation), so V does not jump where the course flips q to keep qw >= 0
-        if not self.sign_invariant:
-            return self.branch(x, x0)
-        flipped = torch.cat([x[:, :3], -x[:, 3:7]], 1)
-        return torch.minimum(self.branch(x, x0), self.branch(flipped, x0))
-
-    def branch(self, x, x0):
         y1 = rehu(self.func(x) - self.func(x0[None]), self.d).squeeze(-1)
         return y1 + self.eps * distance(x, x0.expand_as(x)).square()
 
@@ -202,21 +192,16 @@ def lyapunov_loss(v_x, alpha, ts):
 # ----------------------------------------------------------------------------------------------- policy
 class MyPolicy(nn.Module):
     def __init__(self, input_dim: int, output_dim: int, features=None, exp_stability_rate: float = exp_stability_rate,
-                 window_size: int = window_size, stage_shares: tuple = stage_shares,
-                 discrete_safeguard: bool = discrete_safeguard, sign_invariant_v: bool = sign_invariant_v,
-                 projection_floor: float = projection_floor):
+                 window_size: int = window_size, stage_shares: tuple = stage_shares):
         super().__init__()
         self.slices = feature_slices(features) if features else {}
-        self.config = {"exp_stability_rate": exp_stability_rate, "window_size": window_size, "stage_shares": list(stage_shares),
-                       "discrete_safeguard": discrete_safeguard, "sign_invariant_v": sign_invariant_v,
-                       "projection_floor": projection_floor}
-        self.discrete_safeguard, self.projection_floor = discrete_safeguard, projection_floor
+        self.config = {"exp_stability_rate": exp_stability_rate, "window_size": window_size, "stage_shares": list(stage_shares)}
         self.alpha, self.window_size, self.stage_shares = exp_stability_rate, window_size, tuple(stage_shares)
 
         # ADAPTED: g outputs the course's normalised [v, w] (6) and the gripper, instead of a 7-D ambient derivative
         # projected to the tangent space (ToTangent): [v, w] is already a tangent vector of R3 x S3
         self.g = MLP(7, output_dim, hidden_dim, hidden_layers)
-        self.V = MKLyapunovFunction(7, hidden_dim, hidden_layers, lyapunov_eps, rehu_d, sign_invariant_v)
+        self.V = MKLyapunovFunction(7, hidden_dim, hidden_layers, lyapunov_eps, rehu_d)
 
         self.register_buffer("goal", torch.tensor([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]))
         self.register_buffer("pos_scale", torch.ones(3))
@@ -258,26 +243,9 @@ class MyPolicy(nn.Module):
         out = self.base(x)
         u = out[:, :6]
         v_x, G = self.lie_gradient(x, create_graph)
-        denom = G.square().sum(1, keepdim=True).clamp(min=self.projection_floor)
+        denom = G.square().sum(1, keepdim=True).clamp(min=1e-6)
         u = u - G * F.relu((G * u).sum(1, keepdim=True) + self.alpha * v_x[:, None]) / denom
         return torch.cat([u, out[:, 6:]], dim=1)
-
-    def safeguard(self, x, out, halvings=10):
-        """ADAPTED (our addition): the projection holds in continuous time; over one real step of dt V can still rise
-        where it curves. Backtracking: the step's fraction s halves until V(x_next) <= V(x) exp(-alpha s dt / 2), with
-        [v, w] first scaled into [-1, 1] (the course's pipeline clips it there; scaling keeps the direction, clipping
-        each number would not). Still failing after `halvings`: no motion."""
-        u = out[:, :6] / out[:, :6].abs().amax(1, keepdim=True).clamp(min=1.0)
-        v0 = self.V(x, self.goal)
-        s = torch.ones_like(v0)
-        for _ in range(halvings + 1):
-            v1 = self.V(self.step(x, s[:, None] * u), self.goal)
-            bad = (v1 > v0 * torch.exp(-0.5 * self.alpha * s * self.dt)) & (v0 > 1e-10)
-            if not bad.any():
-                break
-            s = torch.where(bad, s / 2, s)
-        s = torch.where(bad, torch.zeros_like(s), s)
-        return torch.cat([s[:, None] * u, out[:, 6:]], dim=1)
 
     def step(self, x, u):
         """One Euler step of dt on R3 x S3 for the normalised [v, w] u (as puma_policy.py's integrate_1st_order)."""
@@ -335,5 +303,4 @@ class MyPolicy(nn.Module):
 
     def predict(self, x: np.ndarray) -> np.ndarray:
         x_t = self.pose(torch.as_tensor(x, dtype=torch.float32)[None])
-        out = self.output(x_t).detach()
-        return (self.safeguard(x_t, out) if self.discrete_safeguard else out).detach()[0].cpu().numpy()
+        return self.output(x_t).detach()[0].cpu().numpy()

@@ -1,22 +1,3 @@
-"""
-Sensitivity analysis (METRICS.md, "Sensitivity analysis"): two PUMA variants (spherical, euclidean latent distance), one
-parameter at a time from the base setting, 3 values each. Every run is trained with the course's train.py and evaluated
-with eval_offline.py at its best.pt; the results are collected in one table.
-
-The base setting is student/project.yaml (PUMA on the bent dataset) plus the defaults at the top of puma_policy.py.
-Each run gets its own config (results/sweep/configs/<run>.yaml: project.yaml with its policy_name and the changed
-setting under policy:), its own policy folder (policies/sweep_<run>/) and its own evaluation (results/sweep/<run>/).
-Runs already trained or evaluated are skipped, so a stopped sweep goes on where it stopped.
-    python student/tools/sweep.py --list            # the runs, and which are done
-    python student/tools/sweep.py                   # train and evaluate every run not done yet (about 15 min a run)
-    python student/tools/sweep.py --only euc_base   # these runs
-    python student/tools/sweep.py --table           # only the table, from the runs evaluated so far
-    python student/tools/sweep.py --parallel 2      # two runs at a time (the training loop keeps one CPU core busy and
-                                                    # the GPU half idle): each run's output goes to results/sweep/logs/
-    python student/tools/sweep.py --test --only sph_margin_0.01 euc_base --parallel 2   # 2-epoch check of the pipeline
-                                                    # (policies/sweeptest_*, results/sweep_test/: delete them after)
-Writes results/sweep/summary.md and summary.csv.
-"""
 from __future__ import annotations
 
 import argparse
@@ -30,14 +11,13 @@ from pathlib import Path
 
 import yaml
 
-ROOT = Path(__file__).resolve().parents[2]
-PROJECT = ROOT / "student" / "project.yaml"
+ROOT = Path(__file__).resolve().parents[3]
+BASE_CONFIG = ROOT / "student" / "configs" / "puma.yaml"
+EPOCHS = 1000
 OUT = ROOT / "results" / "sweep"
 PYTHON = sys.executable
 PREFIX = "sweep_"
-TEST_EPOCHS = None  # --test: train this many epochs, in policies/sweeptest_* and results/sweep_test
 
-# The base setting (puma_policy.py's defaults) and the values tried, one parameter at a time
 BASE = {"triplet_margin": 1e-8, "stabilization_loss_weight": 1, "latent_space_dim": 300, "imitation_window_size": 15}
 VALUES = {"triplet_margin": [1e-8, 1e-4, 1e-2],
           "stabilization_loss_weight": [0.1, 1, 10],
@@ -62,34 +42,30 @@ def runs() -> list[dict]:
     return out + EXTRA
 
 
-# Follow-ups, after the sweep: the best spherical value of each parameter together, and where a small latent breaks
 TUNED = {"triplet_margin": 1e-2, "stabilization_loss_weight": 10, "latent_space_dim": 64, "imitation_window_size": 15}
 EXTRA = [{"name": "sph_tuned", "variant": "spherical", "parameter": "tuned", "value": None,
           "settings": {"triplet_type": "spherical", **TUNED}}]
 EXTRA += [{"name": f"sph_latent_{n}", "variant": "spherical", "parameter": "latent_space_dim", "value": n,
            "settings": {"triplet_type": "spherical", "latent_space_dim": n}} for n in (7, 8, 12, 16, 32)]
-# Latent 7 again with another seed: did it fail by chance? ("training": settings merged into the config's training:)
 EXTRA += [{"name": "sph_latent_7_seed1", "variant": "spherical", "parameter": "latent_space_dim (seed 1)", "value": 7,
            "settings": {"triplet_type": "spherical", "latent_space_dim": 7}, "training": {"seed": 1}}]
-# State-sized latents without the decoder's LayerNorm (which removes 2 DOF): 7 numbers on the sphere, 6 in Euclidean space
 EXTRA += [{"name": "sph_latent_7_nonorm", "variant": "spherical", "parameter": "latent_space_dim (no decoder norm)",
            "value": 7, "settings": {"triplet_type": "spherical", "latent_space_dim": 7, "decoder_input_norm": False}},
           {"name": "euc_latent_6_nonorm", "variant": "euclidean", "parameter": "latent_space_dim (no decoder norm)",
            "value": 6, "settings": {"triplet_type": "euclidean", "latent_space_dim": 6, "decoder_input_norm": False}}]
 
 
-# The spherical base is the PUMA run trained with project.yaml as it is: reused, not trained again
-REUSE = {"sph_base": "policy_puma_bent"}
+REUSE = {"sph_base": "policy_puma_bent", "sph_tuned": "policy_puma_tuned"}
 
 
 def folder(run: dict) -> Path:
-    if TEST_EPOCHS is None and run["name"] in REUSE:
+    if run["name"] in REUSE:
         return ROOT / "policies" / REUSE[run["name"]]
     return ROOT / "policies" / f"{PREFIX}{run['name']}"
 
 
 def trained(run: dict) -> bool:
-    return (folder(run) / "evaluation.json").exists()  # train.py writes it last
+    return (folder(run) / "evaluation.json").exists()
 
 
 def evaluated(run: dict) -> bool:
@@ -97,27 +73,17 @@ def evaluated(run: dict) -> bool:
 
 
 def write_config(run: dict) -> Path:
-    """project.yaml with the run's policy_name and settings (as written, so {policy_name} stays a placeholder)."""
-    config = yaml.safe_load(PROJECT.read_text())
+    """configs/puma.yaml with the run's policy_name, settings and EPOCHS."""
+    config = yaml.safe_load(BASE_CONFIG.read_text())
     config["policy_name"] = folder(run).name
     config["policy"] = {**config["policy"], **run["settings"]}
-    if folder(run).exists():  # a run stopped half-way: train.py would otherwise write to <name>_2
+    if folder(run).exists():
         config["overwrite"] = True
-    config["training"] = {**config["training"], **run.get("training", {})}
-    if TEST_EPOCHS is not None:
-        config["training"] = {**config["training"], "epochs": TEST_EPOCHS}
+    config["training"] = {**config["training"], "epochs": EPOCHS, **run.get("training", {})}
     path = OUT / "configs" / f"{run['name']}.yaml"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(yaml.safe_dump(config, sort_keys=False))
     return path
-
-
-def check_project():
-    config = yaml.safe_load(PROJECT.read_text())
-    if not str(config["policy"]["type"]).startswith("student/puma_policy.py"):
-        raise SystemExit(f"{PROJECT.relative_to(ROOT)} must be the PUMA setup (puma_policy.py reads its dataset from it)")
-    if not str(config["dataset"]).rstrip("/").endswith("_bent"):
-        print(f"warning: {PROJECT.relative_to(ROOT)} trains on {config['dataset']}, not the bent dataset")
 
 
 def command(args: list[str], log: Path | None):
@@ -136,7 +102,7 @@ def train(run: dict, log: Path | None = None):
 
 def evaluate(run: dict, log: Path | None = None):
     print(f"=== {run['name']}: offline evaluation", flush=True)
-    command([PYTHON, "student/tools/eval_offline.py", "--policy",
+    command([PYTHON, "student/tools/evaluation/eval_offline.py", "--policy",
              f"{run['name']}={folder(run).relative_to(ROOT)}/checkpoints/best.pt",
              "--out", str((OUT / run["name"]).relative_to(ROOT))], log)
 
@@ -155,8 +121,7 @@ def epoch_of(run: dict) -> str:
 
 
 def run_parallel(todo: list[dict], n: int):
-    """n runs at a time, each in its own thread (train, then evaluate), its output in results/sweep/logs/<run>.log;
-    a status line every minute."""
+    """n runs at a time, each logged to results/sweep/logs/<run>.log."""
     logs = OUT / "logs"
     logs.mkdir(parents=True, exist_ok=True)
     queue, active, failed, done = list(todo), {}, [], []
@@ -189,7 +154,7 @@ def run_parallel(todo: list[dict], n: int):
 
 
 def table(all_runs: list[dict]):
-    """One row per evaluated run: the METRICS offline metrics."""
+    """One row per evaluated run: its offline metrics."""
     rows = []
     for run in all_runs:
         if not evaluated(run):
@@ -230,11 +195,7 @@ def main():
     parser.add_argument("--list", action="store_true", help="list the runs and which are done")
     parser.add_argument("--table", action="store_true", help="only write the table")
     parser.add_argument("--parallel", type=int, default=1, help="runs at a time (output into results/sweep/logs/)")
-    parser.add_argument("--test", action="store_true", help="2 epochs per run, in policies/sweeptest_* and results/sweep_test")
     args = parser.parse_args()
-    if args.test:
-        global PREFIX, OUT, TEST_EPOCHS
-        PREFIX, OUT, TEST_EPOCHS = "sweeptest_", ROOT / "results" / "sweep_test", 2
     all_runs = runs()
     chosen = [r for r in all_runs if not args.only or r["name"] in args.only]
     if args.only and len(chosen) != len(args.only):
@@ -244,7 +205,6 @@ def main():
             print(f"{r['name']:22s} trained: {'yes' if trained(r) else 'no ':3s}  evaluated: {'yes' if evaluated(r) else 'no'}")
         return
     if not args.table:
-        check_project()
         todo = [r for r in chosen if not (trained(r) and evaluated(r))]
         if args.parallel > 1:
             run_parallel(todo, args.parallel)

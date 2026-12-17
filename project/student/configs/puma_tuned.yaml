@@ -1,0 +1,32 @@
+# PUMA tuned: the best value of each parameter in the sensitivity analysis
+# Train: python scripts/train.py student/configs/puma_tuned.yaml
+dataset: datasets/insertion_fixed_container_pose_bent
+policy_name: policy_puma_tuned
+
+policy:
+  type: student/puma_policy.py:MyPolicy
+  triplet_margin: 0.01
+  stabilization_loss_weight: 10
+  latent_space_dim: 64
+  imitation_window_size: 15
+  input_features: [left.ee.pose]
+  embedding_dim: 3
+  output_features: [left.commands.arm.ee.velocity, left.commands.gripper]
+  chunk_size: 1
+  execute_steps: 1
+
+training:
+  epochs: 1000
+  batch_size: 256
+  lr: 0.0001
+  weight_decay: 0.0
+  seed: 0
+  checkpoint_every: 50
+  rollout_every: 10
+
+run:
+  checkpoint: policies/{policy_name}/checkpoints/best.pt
+
+evaluate:
+  checkpoint: policies/{policy_name}/checkpoints/best.pt
+  demos: validation

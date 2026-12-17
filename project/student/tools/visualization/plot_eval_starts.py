@@ -1,28 +1,25 @@
-"""The 1000 evaluation starts drawn on the simulator's own picture of the robot, seen from the viewer's camera: the robot
-holds the rod at the goal (PUMA's sim run, just before the release), each start is a dot coloured by its distance from
-its demo's start, the goal is a star, and a small table gives the grid. Light: one 640 x 480 render, no depth image.
-
-    python student/tools/plot_eval_starts.py   -> results/starts/eval_starts_sim_{lily,viridis}.png
-"""
 import json
+import sys
+from pathlib import Path
 
 import h5py
 import matplotlib.pyplot as plt
 import mujoco
 import numpy as np
-
-import eval_common as ec
-from make_video import DEFAULT_MODEL, SCENE
 from rbylearn.sim.launcher import make_simulation, step
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # student/tools
+from common import eval_common as ec
+from make_video import DEFAULT_MODEL, SCENE
+
 OUT = ec.ROOT / "results" / "starts" / "eval_starts_sim_{}.png"
-RUN = ec.ROOT / "logs" / "PolicyController" / "run_1120"  # PUMA from start 750: the robot pose just before it releases
+RUN = ec.ROOT / "datasets" / "insertion_fixed_container_pose" / "demo_0"
 BENT = ec.ROOT / "datasets" / "insertion_fixed_container_pose_bent"
-W, H = 640, 480  # the video tool's size
-CAMERA = ((0.25, 0.15, 0.95), 2.5, 150, -15)  # look-at (m), distance (m), azimuth, elevation (deg): the viewer's angles
-PALETTES = {"lily": ["#ddd3fb", "#b8a3f1", "#9073e4", "#6a4ce2", "#3f2a94"],  # one hue, light (near) to dark (far)
-            "viridis": ["#fde725", "#5ec962", "#21918c", "#3b528b", "#440154"]}  # bright (near) to dark (far)
-TRAIN, VALID = "#257de0", "#f47230"  # as in the dataset figure
+W, H = 640, 480
+CAMERA = ((0.25, 0.15, 0.95), 2.5, 150, -15)
+PALETTES = {"lily": ["#ddd3fb", "#b8a3f1", "#9073e4", "#6a4ce2", "#3f2a94"],
+            "viridis": ["#fde725", "#5ec962", "#21918c", "#3b528b", "#440154"]}
+TRAIN, VALID = "#257de0", "#f47230"
 GOAL = "#ec4647"
 
 
@@ -32,7 +29,7 @@ def load(f):
 
 
 def render():
-    """The scene's picture with the robot at the logged pose just before the release, and the vertical field of view."""
+    """The scene with the robot as in demo 0 just before the release, and the vertical field of view."""
     sim, rm, _, _, gripper = make_simulation(DEFAULT_MODEL, str(ec.ROOT / SCENE))
     tg, g = load("left.commands.gripper")
     t_release = tg[np.argmax(g[:, 0] != g[0, 0]) - 1]
@@ -42,7 +39,7 @@ def render():
         q[list(idx)] = x[np.searchsorted(t, t_release).clip(0, len(t) - 1)]
     sim.data.qpos[sim.qpos_adr] = q
     sim.set_joint_targets(q)
-    gripper.grasp_in_hand()  # the rod in the left hand, the container in the right
+    gripper.grasp_in_hand()
     for _ in range(20):
         sim.data.qpos[sim.qpos_adr] = q
         sim.data.qvel[sim.qpos_adr] = 0.0
@@ -65,7 +62,7 @@ def project(P, fovy):
     up = np.cross(right, fwd)
     d = P - (lookat - dist * fwd)
     z = d @ fwd
-    f = (H / 2) / np.tan(np.radians(fovy) / 2)  # focal length in pixels
+    f = (H / 2) / np.tan(np.radians(fovy) / 2)
     return W / 2 + f * (d @ right) / z, H / 2 - f * (d @ up) / z
 
 
@@ -89,10 +86,10 @@ plt.rcParams.update({"mathtext.fontset": "cm", "font.family": "serif", "font.ser
 for name, bins in PALETTES.items():
     fig, ax = plt.subplots(figsize=(10, 7.5))
     ax.imshow(img, interpolation="lanczos")
-    for i, c in reversed(list(enumerate(bins))):  # far first, so the near starts are on top
+    for i, c in reversed(list(enumerate(bins))):
         m = b == i
         ax.scatter(u[m], v[m], s=16, color=c, edgecolor="#3a3a3a", lw=0.25, alpha=0.9)
-    for group, color in ((split["training"], TRAIN), (split["validation"], VALID)):  # the demos' starts
+    for group, color in ((split["training"], TRAIN), (split["validation"], VALID)):
         du, dv = project(np.array([demo_starts[k] for k in group]), fovy)
         ax.scatter(du, dv, s=34, marker="D", color=color, edgecolor="white", lw=0.8, zorder=4)
     ax.scatter(gu, gv, s=260, marker="*", color=GOAL, edgecolor="white", lw=1.2, zorder=5)

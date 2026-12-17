@@ -13,26 +13,26 @@
 #  {policy_name} below is replaced by its value.
 # =====================================================================================================
 
-# 0. Choose dataset
-dataset: datasets/insertion_fixed_container_pose_bent # options: datasets/insertion_container, datasets/insertion_fixed_container_pose, datasets/insertion_container_with_obstacle
+# 0. Dataset: the course's demos bent to end at the goal (student/tools/data/make_bent_dataset.py)
+dataset: datasets/insertion_fixed_container_pose_bent
 
-# 1. Your policy: what it is, what it sees, what it does
+# 1. The policy (see student/README.md for each one's settings)
 policy_name: policy_snmode_bent_a1 # its runs are saved in policies/<policy_name>/
 
 policy:
-  type: student/snmode_policy.py:MyPolicy  # sNMODE (settings at the top of student/snmode_policy.py); PUMA: student/puma_policy.py:MyPolicy; baseline: student/example_policy.py:ExamplePolicy
+  type: student/snmode_policy.py:MyPolicy # baseline: student/example_policy.py:ExamplePolicy, PUMA: student/puma_policy.py:MyPolicy
+  exp_stability_rate: 1.0 # sNMODE only: alpha (1/s); remove this line for the baseline and PUMA
   input_features: [left.ee.pose]
-  embedding_dim: 3 # the vision encoder's output reduced to its first 3 principal components (PCA), or null for all (1024) of it
+  embedding_dim: 3 # unused (no vision input)
   output_features: [left.commands.arm.ee.velocity, left.commands.gripper]
-  chunk_size: 1 # how many actions the policy predicts at once (action chunking)
-  execute_steps: 1 # how many of the predicted actions the robot runs before the next prediction
-  exp_stability_rate: 1.0
+  chunk_size: 1
+  execute_steps: 1
 
-# 2. Training the policy (python scripts/train.py)
+# 2. Training (python scripts/train.py)
 training:
-  epochs: 1000 # 7860 training rows / batch_size 256 = 31 loss() calls per epoch; sNMODE's 3 stages split them (stage_shares)
-  batch_size: 256 # only sets how many loss() calls an epoch has: PUMA samples its own batches (batch_size in puma_policy.py)
-  lr: 0.0001 # one rate for all of sNMODE's stages (the course's single optimizer)
+  epochs: 1000 # baseline and PUMA: 1500
+  batch_size: 256
+  lr: 0.0001
   weight_decay: 0.0
   seed: 0
   checkpoint_every: 50
@@ -42,10 +42,7 @@ training:
 run:
   checkpoint: policies/{policy_name}/checkpoints/best.pt
 
-# 4. Scoring a trained policy in the simulator (python scripts/evaluate_insertion_sim.py)
+# 4. Scoring a trained policy in the simulator (python scripts/evaluate_sim.py)
 evaluate:
   checkpoint: policies/{policy_name}/checkpoints/best.pt
   demos: validation # "validation", "all", or a list such as [24, 27]
-
-report: 
-  folders: [datasets/insertion_fixed_container_pose, logs/PolicyController]

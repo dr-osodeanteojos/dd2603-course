@@ -1,21 +1,19 @@
-"""DTW to the demos, as a raincloud plot (half violin, box and points per policy): every policy is rolled out offline
-from the start of each of the 15 demos and compared with that (bent) demo, as eval_offline.py does for demos 2 and 11.
-
-    python student/tools/plot_dtw.py   -> results/dtw/dtw_raincloud.png
-"""
 import json
+import sys
+from pathlib import Path
 
 import matplotlib.pyplot as plt
 import numpy as np
+from rbylearn.learning.policies import load_policy
 from scipy.stats import gaussian_kde
 
-import eval_common as ec
-from eval_offline import Batched, dtw_end, load_dataset
-from rbylearn.learning.policies import load_policy
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # student/tools
+from common import eval_common as ec
+from evaluation.eval_offline import Batched, dtw_end, load_dataset
 
 POLICIES = {"Baseline (MLP)": "policies/policy_baseline_bent/checkpoints/best.pt",
             "PUMA": "policies/policy_puma_bent/checkpoints/best.pt",
-            "PUMA tuned": "policies/sweep_sph_tuned/checkpoints/best.pt",
+            "PUMA tuned": "policies/policy_puma_tuned/checkpoints/best.pt",
             "sNMODE": "policies/policy_snmode_bent_a1/checkpoints/epoch_1000.pt"}
 COLORS = ["#257de0", "#f47230", "#00b894", "#6a4ce2"]
 DURATION_S = 60.0
@@ -53,9 +51,9 @@ def main():
     top = max(d.max() for d in dtw.values()) * 1.1
     for row, (name, d) in enumerate(dtw.items()):
         y, c = len(dtw) - 1 - row, COLORS[row]
-        grid = np.linspace(d.min(), d.max(), 300)  # the violin over the data's range only
+        grid = np.linspace(d.min(), d.max(), 300)
         k = gaussian_kde(d)(grid)
-        ax.fill_between(grid, y, y + 0.38 * k / k.max(), color=c, alpha=0.3, lw=0)  # half violin
+        ax.fill_between(grid, y, y + 0.38 * k / k.max(), color=c, alpha=0.3, lw=0)
         ax.plot(grid, y + 0.38 * k / k.max(), color=c, lw=1)
         ax.boxplot(d, positions=[y], vert=False, widths=0.12, patch_artist=True, showfliers=False,
                    boxprops=dict(facecolor=c, edgecolor=c), medianprops=dict(color="white", lw=2),

@@ -1,0 +1,29 @@
+# sNMODE with alpha = 1 1/s
+# Train: python scripts/train.py student/configs/snmode.yaml
+dataset: datasets/insertion_fixed_container_pose_bent
+policy_name: policy_snmode_bent_a1
+
+policy:
+  type: student/snmode_policy.py:MyPolicy
+  exp_stability_rate: 1.0
+  input_features: [left.ee.pose]
+  embedding_dim: 3
+  output_features: [left.commands.arm.ee.velocity, left.commands.gripper]
+  chunk_size: 1
+  execute_steps: 1
+
+training:
+  epochs: 1000
+  batch_size: 256
+  lr: 0.0001
+  weight_decay: 0.0
+  seed: 0
+  checkpoint_every: 50
+  rollout_every: 10
+
+run:
+  checkpoint: policies/{policy_name}/checkpoints/best.pt
+
+evaluate:
+  checkpoint: policies/{policy_name}/checkpoints/best.pt
+  demos: validation

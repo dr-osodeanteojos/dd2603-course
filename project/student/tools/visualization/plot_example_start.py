@@ -1,26 +1,22 @@
-"""One start, the four policies side by side (2x2): each panel shows the training demos, the goal, and that policy's
-offline rollout from the start (from the saved paths of eval_offline.py, no new rollouts). With --video, the same
-panels animated over time.
-
-    python student/tools/plot_example_start.py --start 21           -> results/starts/example_start_21.png
-    python student/tools/plot_example_start.py --start 21 --video   -> results/starts/example_start_21.mp4
-"""
 import argparse
 import json
+import sys
+from pathlib import Path
 
 import h5py
 import matplotlib.pyplot as plt
 import numpy as np
 from matplotlib.animation import FFMpegWriter
 
-import eval_common as ec
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # student/tools
+from common import eval_common as ec
 
 RUNS = {"Baseline (MLP)": ("results/offline", "baseline"), "PUMA": ("results/offline", "puma"),
-        "PUMA tuned": ("results/offline", "puma_tuned"), "sNMODE": ("results/offline_snmode_versions", "snmode_pub")}
+        "PUMA tuned": ("results/offline", "puma_tuned"), "sNMODE": ("results/offline", "snmode")}
 COLORS = ["#257de0", "#f47230", "#00b894", "#6a4ce2"]
 BENT = ec.ROOT / "datasets" / "insertion_fixed_container_pose_bent"
-MARGIN_M = 0.15  # each panel shows the demos' box plus this; a path leaving it is cut at the edge
-SAMPLE_S, FPS = 0.2, 20  # the saved paths' spacing; the video's frame rate
+MARGIN_M = 0.15
+SAMPLE_S, FPS = 0.2, 20
 
 
 def rollout(folder: str, name: str, start: int) -> tuple[np.ndarray, dict]:
@@ -43,18 +39,18 @@ def main():
     goal = np.mean([d[-1] for d in demos], axis=0)
     allp = np.concatenate(demos)
     start = np.asarray(next(s for s in ec.load_starts()["starts"] if s["id"] == args.start)["pose"][:3]) * 100
-    lo = np.minimum(allp.min(0), start) - MARGIN_M * 100  # the demos and the start, plus a margin
+    lo = np.minimum(allp.min(0), start) - MARGIN_M * 100
     hi = np.maximum(allp.max(0), start) + MARGIN_M * 100
 
     runs = {}
     loaded = {name: rollout(folder, key, args.start) for name, (folder, key) in RUNS.items()}
-    for p, row in loaded.values():  # the box also holds every converging path, up to where it converged
+    for p, row in loaded.values():
         if row["converged"]:
             q = p[:int(round(row["convergence_time_s"] / SAMPLE_S)) + 1, :3] * 100
             lo, hi = np.minimum(lo, q.min(0) - 5), np.maximum(hi, q.max(0) + 5)
     for name, (p, row) in loaded.items():
         p = p[:, :3] * 100
-        out = ~np.all((p >= lo) & (p <= hi), axis=1) & (not row["converged"])  # only a non-converging path is cut
+        out = ~np.all((p >= lo) & (p <= hi), axis=1) & (not row["converged"])
         cut = int(np.argmax(out)) if out.any() else len(p)
         status = (f"converged in {row['convergence_time_s']:.1f} s" if row["converged"] else
                   f"left at {cut * SAMPLE_S:.1f} s, {np.linalg.norm(p[-1] - goal) / 100:.0f} m away at 60 s" if out.any()
@@ -62,7 +58,6 @@ def main():
         runs[name] = {"p": p[:cut + 1] if out.any() else p, "cut": cut if out.any() else None, "status": status,
                       "end_s": (row["convergence_time_s"] if row["converged"] else cut * SAMPLE_S)}
         print(f"{name}: {status}")
-    # The view across the baseline's exit, so the direction it leaves in is seen, not along the line of sight
     leave = runs["Baseline (MLP)"]["p"][-1] - start
     azim = float(np.degrees(np.arctan2(leave[1], leave[0]))) - 90
 
@@ -82,7 +77,7 @@ def main():
             ax.plot(*p.T, color=c, lw=2.8)
             ax.scatter(*p[-1], color=c, s=45, depthshade=False)
             ax.scatter(*start, color="#191919", s=50, depthshade=False)
-            ax.scatter(*goal, color="#ec4647", marker="o", s=500, alpha=0.35, lw=0, depthshade=False)  # goal region
+            ax.scatter(*goal, color="#ec4647", marker="o", s=500, alpha=0.35, lw=0, depthshade=False)
             ax.set_xlim(lo[0], hi[0]); ax.set_ylim(lo[1], hi[1]); ax.set_zlim(lo[2], hi[2])
             ax.set_box_aspect(hi - lo)
             for a in (ax.xaxis, ax.yaxis, ax.zaxis):

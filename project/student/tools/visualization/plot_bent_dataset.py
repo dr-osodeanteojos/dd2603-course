@@ -1,14 +1,13 @@
-"""The bent dataset's demos in 3D, with the goal and the region of convergence (1 cm sphere; the 5 deg part is not drawn).
-
-    python student/tools/plot_bent_dataset.py   -> results/dataset/bent_dataset.png
-"""
 import json
+import sys
+from pathlib import Path
 
 import h5py
 import matplotlib.pyplot as plt
 import numpy as np
 
-import eval_common as ec
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # student/tools
+from common import eval_common as ec
 
 BENT = ec.ROOT / "datasets" / "insertion_fixed_container_pose_bent"
 OUT = ec.ROOT / "results" / "dataset" / "bent_dataset.png"
@@ -31,7 +30,7 @@ u, v = np.meshgrid(np.linspace(0, 2 * np.pi, 30), np.linspace(0, np.pi, 15))
 r = ec.REGION_POS_M * 100
 ax.plot_surface(goal[0] + r * np.cos(u) * np.sin(v), goal[1] + r * np.sin(u) * np.sin(v), goal[2] + r * np.cos(v),
                 color=REGION, alpha=0.3, lw=0)
-ax.plot([], [], "o", color=REGION, alpha=0.4, ms=10, label=r"region ($1\,$cm, $5^\circ$)")  # legend entry
+ax.plot([], [], "o", color=REGION, alpha=0.4, ms=10, label=r"region ($1\,$cm, $5^\circ$)")
 ax.view_init(elev=20, azim=-35)
 ax.set_xlabel(r"$x$ [cm]", labelpad=8)
 ax.set_ylabel(r"$y$ [cm]", labelpad=8)

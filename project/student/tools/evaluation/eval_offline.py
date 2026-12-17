@@ -1,56 +1,28 @@
-"""
-Offline evaluation (METRICS.md, "Metrics", offline rows): every policy rolled out from the fixed starts of make_starts.py,
-the velocities integrated exactly (no robot), so it tests the learned vector field.
-
-Per start (1000, the 5 x 4 grid of distance and rotation from a demo's start, 50 each):
-
-    converged         ends inside the region of convergence (1 cm and 5 deg around the goal) and has stopped moving
-                      (its last 1 s under 2 mm/s and 0.5 deg/s), within --duration (60 s)
-    convergence time  when it entered the region for good (s)
-    violation steps   PUMA only: steps outside the region that move the latent state away from the latent goal, with the
-                      distance the policy's stability loss uses (great-circle angle, or squared Euclidean)
-
-Reported (PUMA only): violation free (%), the share of starts without a violation step; mean violation rate (%), the
-share of a start's steps outside the region that are violation steps, averaged over the starts.
-
-and per validation demo 2 and 11 (the only demos with a reference to compare to): DTW (mean distance, m, of the
-time-aligned positions) between the rollout from the demo's start, up to its convergence, and the demo bent to the goal.
-
-The goal is the mean of the training demos' last poses (what puma_policy bends the demos to). The rollouts are the course's
-(rbylearn.learning.evaluation.rollout) run on all starts at once; the script checks they match the course's on a few starts.
-
-    python student/tools/eval_offline.py                                    # baseline, PUMA, PUMA tuned, sNMODE
-    python student/tools/eval_offline.py --policy puma=policies/policy_puma_bent/checkpoints/best.pt
-
-Writes to --out (default results/offline): summary.md, results.json, rollouts.csv, paths.npz (every 4th pose),
-heatmaps.png, convergence_time.png, dtw.png.
-"""
 from __future__ import annotations
 
 import argparse
 import csv
 import json
+import sys
 import time
 from pathlib import Path
 
 import numpy as np
 import torch
+from rbylearn.learning.data import load_dataset
+from rbylearn.learning.evaluation import rollout
+from rbylearn.learning.policies import load_policy
 
-import eval_common as ec  # noqa: E402  (same folder; puts student/ on the path)
-from rbylearn.learning.data import load_dataset  # noqa: E402
-from rbylearn.learning.evaluation import rollout  # noqa: E402
-from rbylearn.learning.policies import load_policy  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # student/tools
+from common import eval_common as ec
 
 DTW_DEMOS = (2, 11)
-VIOLATION_TOL = 1e-5  # relative latent distance increase counted as a violation (float32 noise is ~1e-7): relative, so
-#                       the great-circle angle (radians) and the squared Euclidean distance (any scale) are counted alike
-PATH_EVERY = 4  # poses kept in paths.npz
-CHECK_STARTS = 3  # starts compared with the course's rollout()
-COLORS = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2", "#ec4647"]  # categorical, in order
-BLUES = ["#84b9f3", "#519ced", "#257de0", "#1b64be", "#1757ac", "#0f4a96", "#0e3d7e"]  # sequential (step 250 -> 700)
+VIOLATION_TOL = 1e-5
+PATH_EVERY = 4
+CHECK_STARTS = 3
+COLORS = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2", "#ec4647"]
 
 
-# ----------------------------------------------------------------------------------------------------- batched rollout
 class Batched:
     """The course's rollout (process_observation -> predict -> process_action -> frame_to_command) on N poses at once."""
 
@@ -61,11 +33,11 @@ class Batched:
             raise SystemExit(f"Offline rollouts need {ec.FEATURE} as the only input, not {self.inputs}")
         self.velocity = next(f for f in self.outputs if f.endswith("commands.arm.ee.velocity"))
         self.snmode = hasattr(self.policy, "V") and hasattr(self.policy, "lie_gradient")
-        self.puma = self.snmode or (hasattr(self.policy, "encoder") and hasattr(self.policy, "decoder_dx"))  # has a V
+        self.puma = self.snmode or hasattr(self.policy, "decoder_dx")
         if self.snmode:
             self.metric_name = "sNMODE's V"
         elif self.puma:
-            from puma.agent.utils.ranking_losses import TripletLoss, great_circle_distance
+            from puma.ranking_losses import TripletLoss, great_circle_distance
             if isinstance(self.policy.triplet_loss, TripletLoss):
                 self.metric_name = "squared Euclidean"
                 self.metric = lambda a, b: (a - b).pow(2).sum(1)
@@ -74,10 +46,10 @@ class Batched:
                 self.metric = great_circle_distance
             with torch.no_grad():
                 self.y_goal = self.policy.update_goal_latent_space()
-        self.batch_ok = None  # whether policy(x) on a batch gives predict(x) row by row (non-PUMA policies)
+        self.batch_ok = None
 
     def observe(self, X: np.ndarray) -> np.ndarray:
-        frame = {ec.FEATURE: X}  # the batch is the steps' time axis
+        frame = {ec.FEATURE: X}
         for step in self.pipeline.steps:
             if "observation" in step.hooks:
                 frame = step.forward(frame)
@@ -86,17 +58,16 @@ class Batched:
     def predict(self, Z: np.ndarray):
         """Policy outputs (N, output_dim) and, for PUMA, the latent distances to the goal (N,)."""
         with torch.no_grad():
-            if self.snmode:  # its projected field, and V as the distance to the goal
+            if self.snmode:
                 x = self.policy.pose(torch.as_tensor(Z, dtype=torch.float32))
                 out = self.policy.output(x).detach()
                 return out.cpu().numpy(), self.policy.V(x, self.policy.goal).cpu().numpy()
             if self.puma:
-                from puma_policy import project_to_manifold
+                from puma.geometry import project_to_manifold
                 x = project_to_manifold(torch.as_tensor(Z, dtype=torch.float32, device=self.policy.device))
                 y = self.policy.encoder(x)
                 d = self.metric(self.y_goal.expand(len(y), -1), y)
-                out = self.policy.output(x) if hasattr(self.policy, "output") else self.policy.decoder_dx(y)
-                return out.cpu().numpy(), d.cpu().numpy()
+                return self.policy.decoder_dx(y).cpu().numpy(), d.cpu().numpy()
             if self.batch_ok is None:
                 try:
                     Y = self.policy(torch.as_tensor(Z, dtype=torch.float32)).cpu().numpy()
@@ -122,7 +93,7 @@ class Batched:
         out[:, :3] += V[:, :3] * self.dt
         r = V[:, 3:6] * self.dt
         angle = np.linalg.norm(r, axis=1, keepdims=True)
-        dq = np.concatenate([np.cos(angle / 2), np.sinc(angle / (2 * np.pi)) * r / 2], axis=1)  # sin(a/2)/a * r
+        dq = np.concatenate([np.cos(angle / 2), np.sinc(angle / (2 * np.pi)) * r / 2], axis=1)
         q = X[:, 3:7]
         w1, v1, w2, v2 = dq[:, :1], dq[:, 1:], q[:, :1], q[:, 1:]
         q = np.concatenate([w1 * w2 - (v1 * v2).sum(1, keepdims=True), w1 * v2 + w2 * v1 + np.cross(v1, v2)], axis=1)
@@ -146,7 +117,7 @@ class Batched:
                 if k == n_steps:
                     break
                 X = self.step(X, self.act(Y))
-                X[~np.all(np.isfinite(X), axis=1) | (np.abs(X[:, :3]) > 100).any(1)] = np.nan  # diverged: stays NaN
+                X[~np.all(np.isfinite(X), axis=1) | (np.abs(X[:, :3]) > 100).any(1)] = np.nan
                 paths[:, k + 1] = X
         return paths, latent
 
@@ -161,10 +132,8 @@ def check_against_course(b: Batched, starts: np.ndarray, n_steps: int = 200) -> 
     return worst
 
 
-# ----------------------------------------------------------------------------------------------------- metrics
 def violations(latent: np.ndarray, paths: np.ndarray, goal: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Per start, the number of steps (starting outside the region) where the latent distance to the goal grows, and
-    the number of steps starting outside the region."""
+    """Per start: steps outside the region where V grows, and steps outside the region."""
     pos = np.linalg.norm(paths[:, :-1, :3] - goal[:3], axis=2)
     q = paths[:, :-1, 3:7]
     rot = np.rad2deg(2 * np.arccos(np.clip(np.abs(np.nan_to_num(q) @ goal[3:7]), 0, 1)))
@@ -175,8 +144,7 @@ def violations(latent: np.ndarray, paths: np.ndarray, goal: np.ndarray) -> tuple
 
 
 def dtw_end(p: np.ndarray, c: dict, dt: float) -> int:
-    """Where the path is cut for DTW: where it converged, or else where it stopped moving for good (the time standing
-    still at the end would otherwise be aligned with the demo's end, lowering the mean distance)."""
+    """Where a path is cut for DTW: where it converged, else where it stopped moving."""
     if c["converged"]:
         return int(round(c["convergence_time_s"] / dt)) + 1
     speed = np.linalg.norm(np.diff(p[:, :3], axis=0), axis=1) / dt
@@ -197,72 +165,6 @@ def cell_summary(rows: list[dict], puma: bool) -> dict:
         rates = [r["violation_steps"] / r["outside_steps"] for r in rows if r.get("outside_steps")]
         out["violation_rate_mean"] = float(np.mean(rates)) if rates else None
     return out
-
-
-# ----------------------------------------------------------------------------------------------------- plots
-def plot_heatmaps(out: Path, names, cells, grid, puma_names):
-    import matplotlib.pyplot as plt
-    from matplotlib.colors import LinearSegmentedColormap
-    cmap = LinearSegmentedColormap.from_list("blues", ["#f4f8fd", *BLUES])
-    panels = [("converged", "Converged (%)", 100, (0, 100)),
-              ("convergence_time_median_s", "Median convergence time (s)", 1, None),
-              ("violation_free", "Violation free (%)", 100, (0, 100))]
-    d_edges, r_edges = grid["distance_cm"], grid["rotation_deg"]
-    nd, nr = len(d_edges) - 1, len(r_edges) - 1
-    fig, axes = plt.subplots(len(names), 3, figsize=(15, 3.6 * len(names)), squeeze=False)
-    for i, name in enumerate(names):
-        for j, (key, title, factor, lim) in enumerate(panels):
-            ax = axes[i, j]
-            if key == "violation_free" and name not in puma_names:
-                ax.axis("off")
-                ax.text(0.5, 0.5, "PUMA only", ha="center", va="center", color="#666666")
-                continue
-            M = np.full((nd, nr), np.nan)
-            for c in cells[name]:
-                v = c[key]
-                M[c["cell"][0], c["cell"][1]] = np.nan if v is None else v * factor
-            vmax = lim[1] if lim else max(np.nanmax(M) if np.isfinite(M).any() else 1, 1)
-            im = ax.imshow(M, cmap=cmap, vmin=lim[0] if lim else 0, vmax=vmax, aspect="auto")
-            for a in range(nd):
-                for b in range(nr):
-                    txt = "-" if np.isnan(M[a, b]) else (f"{M[a, b]:.0f}" if factor == 100 else f"{M[a, b]:.1f}")
-                    dark = np.isfinite(M[a, b]) and M[a, b] > 0.55 * vmax
-                    ax.text(b, a, txt, ha="center", va="center", fontsize=9, color="white" if dark else "#191919")
-            ax.set_xticks(range(nr), [f"{r_edges[b]}-{r_edges[b + 1]}" for b in range(nr)])
-            ax.set_yticks(range(nd), [f"{d_edges[a]}-{d_edges[a + 1]}" for a in range(nd)])
-            ax.set_xlabel("rotation from the demo start (deg)", color="#666666")
-            ax.set_ylabel("distance from the demo start (cm)", color="#666666")
-            ax.set_title(f"{name}: {title}", fontsize=11)
-            for s in ax.spines.values():
-                s.set_visible(False)
-            fig.colorbar(im, ax=ax, fraction=0.04)
-    fig.tight_layout()
-    fig.savefig(out / "heatmaps.png", dpi=130)
-    plt.close(fig)
-
-
-def plot_convergence_time(out: Path, names, rows, duration):
-    import matplotlib.pyplot as plt
-    fig, ax = plt.subplots(figsize=(7.5, 4.5))
-    for i, name in enumerate(names):
-        t = np.sort([r["convergence_time_s"] for r in rows[name] if r["converged"]])
-        n = len(rows[name])
-        x = np.concatenate([[0], t, [duration]])
-        y = np.concatenate([[0], np.arange(1, len(t) + 1) / n, [len(t) / n]]) * 100
-        ax.step(x, y, where="post", color=COLORS[i % len(COLORS)], lw=2, label=f"{name} ({len(t) / n:.0%} by {duration:g} s)")
-    ax.set_xlabel("time (s)")
-    ax.set_ylabel("starts converged (%)")
-    ax.set_ylim(0, 100)
-    ax.set_xlim(0, duration)
-    ax.grid(color="#e6e6e6", lw=0.8)
-    ax.set_axisbelow(True)
-    for s in ("top", "right"):
-        ax.spines[s].set_visible(False)
-    ax.legend(frameon=False, loc="lower right")
-    ax.set_title("Share of the starts converged by each time")
-    fig.tight_layout()
-    fig.savefig(out / "convergence_time.png", dpi=130)
-    plt.close(fig)
 
 
 def plot_dtw(out: Path, names, dtw_rows, episodes, goal):
@@ -291,20 +193,16 @@ def plot_dtw(out: Path, names, dtw_rows, episodes, goal):
 
 
 def replot(out: Path):
-    """The plots again from a saved results.json (to change how they look without running the rollouts again)."""
+    """dtw.png again from a saved results.json."""
     res = json.loads((out / "results.json").read_text())
     names = list(res["policies"])
-    puma_names = [n for n in names if "latent_metric" in res["policies"][n]]
     goal = np.asarray(res["goal"])
     episodes = load_dataset(ec.ROOT / res["dataset"])
-    plot_heatmaps(out, names, res["cells"], res["grid"], puma_names)
-    plot_convergence_time(out, names, res["rollouts"], res["settings"]["duration_s"])
     if all("path" in r for rs in res["dtw"].values() for r in rs):
         plot_dtw(out, names, res["dtw"], episodes, goal)
     print(f"Redrew the plots in {out}")
 
 
-# ----------------------------------------------------------------------------------------------------- main
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--policy", action="append", help="name=checkpoint (repeatable; default: the four presented models)")
@@ -354,7 +252,6 @@ def main():
             raise SystemExit(f"{name}: the batched rollout differs from the course's ({diff:.1e}); not evaluating")
         n_steps = int(round(args.duration / b.dt))
 
-        # The grid's starts and the DTW demos' starts in one batch
         demo_S = np.array([episodes[i][ec.FEATURE][0] for i in dtw_demos]).reshape(-1, 7)
         P, L = b.run(np.vstack([S, demo_S]), n_steps)
         n_viol, n_out = violations(L, P, goal) if L is not None else (None, None)
@@ -390,7 +287,6 @@ def main():
         print(f"{name}: converged {o['converged']:.1%}"
               + (f", violation free {o['violation_free']:.1%}" if b.puma else "") + f" ({notes[name]['seconds']} s)")
 
-    # Outputs -----------------------------------------------------------------------------------------------------
     names = list(policies)
     dt = notes[names[0]]["dt"]
     results = {"dataset": str(dataset.relative_to(ec.ROOT)), "split": first, "goal": goal.tolist(),
@@ -403,7 +299,7 @@ def main():
                            "q_start": s["q_left"], "distance_m": s["distance_m"], "rotation_deg": s["rotation_deg"],
                            "cell": s["cell"], "cell_label": s["cell_label"], "sim": s["sim"]} for s in starts],
                "cells": cells, "rollouts": rows,
-               "dtw": dtw_rows}  # with each rollout's path, so --replot can redraw dtw.png
+               "dtw": dtw_rows}
     (out / "results.json").write_text(json.dumps(results, indent=1))
     np.savez_compressed(out / "paths.npz", **paths_out)
     with open(out / "rollouts.csv", "w", newline="") as f:
@@ -414,15 +310,12 @@ def main():
         for n in names:
             for r in rows[n]:
                 w.writerow({"policy": n, **r})
-    plot_heatmaps(out, names, cells, starts_file["grid"], puma_names)
-    plot_convergence_time(out, names, rows, args.duration)
     plot_dtw(out, names, dtw_rows, episodes, goal)
 
-    # summary.md
     def pct(x):
         return "-" if x is None else f"{x:.0%}"
 
-    def pct1(x):  # the violation columns: one decimal, so 99.6% does not show as 100%
+    def pct1(x):
         return "-" if x is None else f"{x:.1%}"
 
     def sec(x):
@@ -458,7 +351,7 @@ def main():
               ", ".join(f"{n} {notes[n]['rollout_check_max_diff']:.0e}" for n in names) + ")."]
     (out / "summary.md").write_text("\n".join(lines) + "\n")
     print("\n".join(lines[:5 + len(names)]))
-    print(f"\nSaved {out}: summary.md, results.json, rollouts.csv, paths.npz, heatmaps.png, convergence_time.png, dtw.png")
+    print(f"\nSaved {out}: summary.md, results.json, rollouts.csv, paths.npz, dtw.png")
 
 
 if __name__ == "__main__":

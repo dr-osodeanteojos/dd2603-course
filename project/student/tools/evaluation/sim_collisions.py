@@ -1,50 +1,3 @@
-"""
-Collisions in the simulator runs (eval_sim.py), from their logs: every run replayed geometrically, without the simulator.
-
-The policies know nothing of the scene (future work: obstacle-aware policies). The simulator makes some contacts physical
-and lets others pass through (their contype / conaffinity bits): the left arm passes through itself, the torso, the right
-arm and the container, but the rod in the hand hits the container and the table, and the arm hits the table. So only a
-physical collision can change how a simulator run ends; the pass-through ones would only matter on the real robot.
-
-Per run (logs/PolicyController/run_<n>, the joint positions of the left arm, the torso and the right arm at 20 Hz):
-
-  - every logged step is checked, and between two steps the joints are interpolated (sub-steps of at most --step-deg in any
-    joint), so a short contact between two logged steps is not missed
-  - the rod is in the left hand until the gripper opens (left.gripper.closing below half its starting value); after that
-    the rod is no longer checked (in the simulator it falls), only the robot is
-  - contacts (robot_scene.RobotScene, the simulator's own MuJoCo model, the rod in the hand included): every contact whose
-    pair of bodies does not touch in the demos, or touches deeper than in the demos (plus --tol for the pass-through
-    pairs: the physical ones the simulator keeps shallow, so any contact beyond the demos' counts)
-  - grouped by what touches what:
-        self           robot / robot, or the rod / robot            pass-through
-        container      robot / the container (in the right hand)    pass-through
-        environment    robot or rod / table or floor                physical
-        rod-rim        the rod / the container, its tip outside the tube (the rim, the outside wall)   physical
-        rod-insertion  the rod / the container, its tip inside the tube: the insertion itself, not counted
-
-A run "collided" if it has a counted contact (all but rod-insertion) before the release (after it, the insertion is decided).
-A run "reached a joint limit" if, before the release, a left-arm joint came within LIMIT_DEG of its limit (the rby1-sdk's,
-which the simulator holds; the demos never come that close): the arm is clamped there, so the hand stops following the
-policy, and it would not work on the real robot either. Reported (collisions.md), for rod inside and converged:
-
-    simulator            as run
-    collision-free       succeeded and did not collide (physical or pass-through) before the release
-    valid runs           each policy's runs that did not reach a joint limit: the simulator and collision-free results on them
-    real robot           collision-free and no joint limit, over all runs (a run that reached a limit counts as a failure)
-
-with 95% intervals, how the colliding runs ended, which bodies collided first, and paired tests (McNemar, exact) between the
-policies on the same starts for the simulator and collision-free results.
-
-Only the policies run on the same starts are compared (--policy to choose them; by default those run on the most starts).
-
-    python student/tools/sim_collisions.py                       # every run of results/sim/runs.json
-    python student/tools/sim_collisions.py --logs /path/to/logs  # the logs are elsewhere (run_<n> folders)
-    python student/tools/sim_collisions.py --report              # only the summary again, from collisions.json
-    python student/tools/sim_collisions.py --log logs/PolicyController/run_1   # one log, printed
-
-Writes results/sim/collisions.json, collisions.csv and collisions.md. Runs already in collisions.json are not replayed
-again unless --redo.
-"""
 from __future__ import annotations
 
 import argparse
@@ -58,21 +11,21 @@ from pathlib import Path
 import mujoco
 import numpy as np
 
-sys.path.insert(0, str(Path(__file__).parent))
-import eval_common as ec  # noqa: E402
-from robot_scene import FEATURES, SDK_LIMITS_DEG, RobotScene  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # student/tools
+from common import eval_common as ec
+from common.robot_scene import FEATURES, SDK_LIMITS_DEG, RobotScene
 
-PHYSICAL = ("environment", "rod-rim")  # the simulator makes these contacts physical: they can change how a run ends
-PASS_THROUGH = ("self", "container")  # the simulator lets these pass through: they only matter on the real robot
-COUNTED = (*PHYSICAL, *PASS_THROUGH)  # the groups that make a run "collided"
+PHYSICAL = ("environment", "rod-rim")
+PASS_THROUGH = ("self", "container")
+COUNTED = (*PHYSICAL, *PASS_THROUGH)
 GROUPS = (*COUNTED, "rod-insertion")
-LIMIT_DEG = 2.0  # deg: a left-arm joint this close to its limit (the rby1-sdk's, what the simulator holds) reached it
-TIP_MARGIN = 0.002  # m: the rod's tip counts as inside the tube up to this far beyond its inner radius
+LIMIT_DEG = 2.0
+JUMP_DEG = 10.0
+TIP_MARGIN = 0.002
 TABLE_GEOMS = {"table_top", "floor"}
-CLOSED_FRACTION = 0.5  # the rod is held while left.gripper.closing is above this fraction of its starting value
+CLOSED_FRACTION = 0.5
 
 
-# ----------------------------------------------------------------------------------------------------- the scene
 class Checker:
     """The robot and the scene, with the contacts the demos have allowed (as make_starts.py)."""
 
@@ -91,7 +44,6 @@ class Checker:
         self.container = m.body("container").id
         self.table = {m.geom(n).id for n in TABLE_GEOMS}
         self.robot = self.scene.robot_bodies
-        # The container's tube, in its own frame (its walls along z, open at the top): inner radius and the rim's height
         walls = [g for g in range(m.ngeom) if m.geom(g).name.startswith("container_wall")]
         self.tube_radius = min(np.linalg.norm(m.geom_pos[g][:2]) - m.geom_size[g][0] for g in walls)
         self.tube_top = max(m.geom_pos[g][2] + m.geom_size[g][2] for g in walls)
@@ -122,7 +74,7 @@ class Checker:
             return "rod-insertion" if self.tip_inside() else "rod-rim"
         if "container" in parts:
             return "container"
-        return "self"  # robot / robot, rod / robot
+        return "self"
 
     def contacts(self, q: dict[str, np.ndarray], rod_held: bool) -> list[dict]:
         """The contacts at these joint positions that the demos do not have (or deeper), with their group."""
@@ -141,18 +93,17 @@ class Checker:
                 continue
             depth = -float(c.dist)
             if depth < 0:
-                continue  # not touching
+                continue
             physical = "table" in (pa, pb) or {pa, pb} == {"rod", "container"}
             allowed = self.scene.allowed.get((a, b))
             if allowed is not None and depth <= allowed + (0.0 if physical else self.tol):
-                continue  # as in the demos
+                continue
             key = (a, b)
             if key not in deepest or depth > deepest[key]["depth_m"]:
                 deepest[key] = {"pair": f"{a} / {b}", "group": self.group(pa, pb), "depth_m": depth}
         return list(deepest.values())
 
 
-# ----------------------------------------------------------------------------------------------------- one run
 def _load_one(folder: Path) -> dict:
     """One log folder (load_dataset reads a whole folder of runs: read this one through a temporary link)."""
     import tempfile
@@ -163,6 +114,16 @@ def _load_one(folder: Path) -> dict:
         if cfg.exists():
             (Path(tmp) / "dataset_config.json").symlink_to(cfg.resolve())
         return load_dataset(tmp)[0]
+
+
+def max_joint_step(log: dict, release_t_s: float | None) -> float:
+    """Largest change of a left-arm joint between two logged steps (deg) before the release."""
+    t = np.asarray(log[FEATURES["left_arm"] + ".timestamps"], float)
+    q = np.rad2deg(np.asarray(log[FEATURES["left_arm"]], float))
+    n = min(len(t), len(q))
+    step = np.abs(np.diff(q[:n], axis=0)).max(1)
+    held = (t[1:n] - t[0]) < release_t_s if release_t_s else np.ones(len(step), bool)
+    return float(step[held].max()) if held.any() else 0.0
 
 
 def check_run(chk: Checker, log: dict, step_deg: float) -> dict:
@@ -177,7 +138,7 @@ def check_run(chk: Checker, log: dict, step_deg: float) -> dict:
 
     first = {g: None for g in GROUPS}
     first_any = {"before": None, "after": None}
-    first_kind = {"physical": None, "pass_through": None}  # before the release
+    first_kind = {"physical": None, "pass_through": None}
     deepest = {g: 0.0 for g in GROUPS}
     pairs = {}
     checked = 0
@@ -206,8 +167,6 @@ def check_run(chk: Checker, log: dict, step_deg: float) -> dict:
                 if kind and held and first_kind[kind] is None:
                     first_kind[kind] = {"t_s": round(tt, 3), "pair": c["pair"], "group": g, "depth_m": round(c["depth_m"], 4)}
     before = first_any["before"]
-    # Joint limits (the demos never come within LIMIT_DEG of one): the first logged step, before the release, where a
-    # left-arm joint is that close to its limit
     q = np.rad2deg(Q["left_arm"][:n])
     lo, hi = np.array(SDK_LIMITS_DEG[0]), np.array(SDK_LIMITS_DEG[1])
     at = (q < lo + LIMIT_DEG) | (q > hi - LIMIT_DEG)
@@ -226,10 +185,9 @@ def check_run(chk: Checker, log: dict, step_deg: float) -> dict:
             "groups": {g: v for g, v in first.items() if v}, "deepest_m": {g: round(v, 4) for g, v in deepest.items() if v},
             "pairs": {p: round(v, 4) for p, v in sorted(pairs.items(), key=lambda x: -x[1])},
             "release_t_s": t_release, "duration_s": round(float(t[n - 1] - t[0]), 2), "logged_steps": int(n),
-            "checked_poses": checked}
+            "checked_poses": checked, "max_joint_step_deg": round(max_joint_step(log, t_release), 2)}
 
 
-# ----------------------------------------------------------------------------------------------------- statistics
 def wilson(k: int, n: int, z: float = 1.96) -> tuple[float, float]:
     if n == 0:
         return float("nan"), float("nan")
@@ -250,7 +208,6 @@ def mcnemar(a: np.ndarray, b: np.ndarray) -> tuple[int, int, float]:
     return only_a, only_b, min(1.0, p)
 
 
-# ----------------------------------------------------------------------------------------------------- report
 def ended_kind(ended: str) -> str:
     for key, kind in (("released", "released"), ("Timed out", "timed out"), ("faster than", "safety stop: joint speed"),
                       ("moved at", "safety stop: joint speed"), ("workspace", "safety stop: workspace"),
@@ -275,7 +232,7 @@ def report(runs: dict, col: dict, names: list[str], out: Path) -> str:
     physical = {n: np.array([col[n][s].get("first_physical") is not None for s in starts]) for n in names}
     passing = {n: np.array([col[n][s].get("first_pass_through") is not None for s in starts]) for n in names}
     limited = {n: np.array([col[n][s].get("joint_limit") is not None for s in starts]) for n in names}
-    no_limit_any = ~np.any([limited[n] for n in names], axis=0)  # starts where no policy reached a joint limit
+    no_limit_any = ~np.any([limited[n] for n in names], axis=0)
 
     def ok(n, key):
         return np.array([bool(runs[n][s].get(key)) for s in starts])
@@ -363,6 +320,7 @@ def report(runs: dict, col: dict, names: list[str], out: Path) -> str:
                              f"{mcnemar(fa & ~limited[a], fb & ~limited[b])[2]:.2f}")
             L.append(f"| {a} | " + " | ".join(cells) + " |")
 
+    L += comparison(runs, col, names, starts)
     L += ["\n## Notes\n",
           "- Replayed with robot_scene.py (the simulator's MuJoCo model, with the rod in the left hand): every logged step "
           "(20 Hz), and between two steps the joints interpolated so no joint moves more than the sub-step (default 1 deg).",
@@ -376,7 +334,41 @@ def report(runs: dict, col: dict, names: list[str], out: Path) -> str:
     return text
 
 
-# ----------------------------------------------------------------------------------------------------- main
+def weird(run: dict, c: dict) -> bool:
+    """A joint jumped more than JUMP_DEG in one logged step before the release, or a joint-speed safety stop."""
+    ended = run.get("ended", "")
+    return c["max_joint_step_deg"] > JUMP_DEG or "faster than" in ended or "moved at" in ended
+
+
+def comparison(runs: dict, col: dict, names: list[str], starts: list[str]) -> list[str]:
+    """The presentation's simulator table: the same starts for every policy without self-collisions, and each policy's
+    runs without joint limits."""
+    self_hit = {n: {s for s in starts if "self" in col[n][s]["groups_before_release"]} for n in names}
+    limit = {n: {s for s in starts if col[n][s].get("joint_limit")} for n in names}
+    same = [s for s in starts if not any(s in self_hit[n] for n in names)]
+    start_limit = {s for s in starts if all(s in limit[n] for n in names)}
+    pct = lambda k, n: f"{k / n:.0%}" if n else "-"  # noqa: E731
+    L = ["\n## Simulator comparison\n",
+         f"Same {len(same)} starts: the starts where no policy collides with itself before the release (joint limits and "
+         f"joint jumps count as failures). Without joint limits: each policy's runs without a self-collision, a joint "
+         f"jump (> {JUMP_DEG:g} deg in one step) or joint-speed stop, a joint limit, or a start where every policy "
+         f"reaches a limit ({len(start_limit)} starts).\n",
+         "| Policy | Same starts: converged | Same starts: rod inside | Without joint limits: runs | converged | rod inside |",
+         "| --- | --- | --- | --- | --- | --- |"]
+    for n in names:
+        clean = [s for s in starts if s not in self_hit[n] and s not in start_limit and s not in limit[n]
+                 and not weird(runs[n][s], col[n][s])]
+        count = lambda ss, key: sum(bool(runs[n][s].get(key)) for s in ss)  # noqa: E731
+        L.append(f"| {n} | {pct(count(same, 'converged'), len(same))} | {pct(count(same, 'rod_inside'), len(same))} | "
+                 f"{len(clean)} | {pct(count(clean, 'converged'), len(clean))} | {pct(count(clean, 'rod_inside'), len(clean))} |")
+    return L
+
+
+def log_folder(run: dict, logs: Path | None) -> Path:
+    folder = Path(run["run"])
+    return (logs / folder.name) if logs else (folder if folder.is_absolute() else ec.ROOT / folder)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--sim", type=Path, default=ec.ROOT / "results" / "sim", help="eval_sim.py's folder (runs.json)")
@@ -400,7 +392,7 @@ def main():
 
     runs = json.loads((args.sim / "runs.json").read_text())
     most = max(len(v) for v in runs.values())
-    names = args.policy or [n for n in runs if len(runs[n]) == most]  # the policies run on the most starts
+    names = args.policy or [n for n in runs if len(runs[n]) == most]
     path = args.sim / "collisions.json"
     col = json.loads(path.read_text()) if path.exists() else {}
     if not args.report:
@@ -410,8 +402,7 @@ def main():
         t0 = time.time()
         for i, (n, s) in enumerate(todo):
             r = runs[n][s]
-            folder = Path(r["run"])
-            folder = (args.logs / folder.name) if args.logs else (folder if folder.is_absolute() else ec.ROOT / folder)
+            folder = log_folder(r, args.logs)
             if not folder.exists():
                 missing.append(str(folder))
                 continue
@@ -426,6 +417,10 @@ def main():
             if done % 20 == 0:
                 path.write_text(json.dumps(col, indent=1))
                 print(f"  {i + 1}/{len(todo)} ({time.time() - t0:.0f} s)")
+        for n in names:
+            for s, c in col.get(n, {}).items():
+                if "max_joint_step_deg" not in c and log_folder(c, args.logs).exists():
+                    c["max_joint_step_deg"] = round(max_joint_step(_load_one(log_folder(c, args.logs)), c["release_t_s"]), 2)
         if not col:
             raise SystemExit(f"No run replayed: {len(missing)} runs without a log (e.g. {missing[0] if missing else '-'}): "
                              "pass --logs <folder with the run_<n> logs>")

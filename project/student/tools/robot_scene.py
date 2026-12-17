@@ -23,6 +23,7 @@ ROOT = Path(__file__).resolve().parents[2]
 ARM = [f"left_arm_{i}" for i in range(7)]
 FIXED = {"torso": [f"torso_{i}" for i in range(6)], "right_arm": [f"right_arm_{i}" for i in range(7)]}
 EE_BODY = "EE_BODY_L"
+HELD_ROD_GEOM = "rod_collision_in_hand"  # the rod in the left hand (rbylearn.sim.simulation.load_model's "_in_hand" copy)
 FEATURES = {"torso": "torso.joints.position", "right_arm": "right.arm.joints.position", "left_arm": "left.arm.joints.position"}
 
 
@@ -76,7 +77,9 @@ class RobotScene:
         # Collisions: the robot's collision geoms (not the wheels), the held rod, the container, the table and the floor,
         # all against all (MuJoCo still skips a body against its parent and against itself)
         free_rod = m.body("rod").id if "rod" in [m.body(b).name for b in range(m.nbody)] else -1
-        names = {"rod_collision", "container_bottom", "table_top", "floor"}
+        # The held rod is the course loader's copy fixed to the hand: its geoms are "<name>_in_hand" (rod_collision_in_hand);
+        # "rod_collision" is the free copy, which only appears once the rod is let go
+        names = {HELD_ROD_GEOM, "container_bottom", "table_top", "floor"}
         for g in range(m.ngeom):
             body = m.geom_bodyid[g]
             keep = (m.geom(g).name in names or m.geom(g).name.startswith("container_wall") or
@@ -173,7 +176,8 @@ class RobotScene:
         return segs
 
     def rod_segment(self) -> np.ndarray:
-        g = self.m.geom("rod_collision").id
+        """The held rod's axis, end to end (its collision capsule's), at the current joint positions."""
+        g = self.m.geom(HELD_ROD_GEOM).id
         axis = self.d.geom_xmat[g].reshape(3, 3)[:, 2]
         half = self.m.geom_size[g][1] + self.m.geom_size[g][0]
         return np.array([self.d.geom_xpos[g] - half * axis, self.d.geom_xpos[g] + half * axis])

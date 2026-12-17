@@ -1,5 +1,5 @@
 """
-What the evaluation scripts share (make_starts.py, eval_offline.py, eval_sim.py, eval_bent.py, interactive_plot.py): the
+What the evaluation scripts share (make_starts.py, eval_offline.py, eval_sim.py and the plot scripts): the
 goal, the region of convergence, when a path has converged, the course's rod test, DTW, and loading the policies and
 the starts. See METRICS.md.
 """
@@ -26,8 +26,10 @@ REGION_POS_M, REGION_ROT_DEG = 0.01, 5.0
 # Stopped moving: under these speeds during the last STILL_S seconds (run_policy.py's own test of a stopped hand)
 STILL_SPEED_M_S, STILL_SPEED_DEG_S, STILL_S = 0.002, 0.5, 1.0
 
-DEFAULT_POLICIES = ["baseline=policies/policy_baseline/checkpoints/best.pt",
-                    "puma=policies/puma_policy/checkpoints/best_bent.pt"]
+DEFAULT_POLICIES = ["baseline=policies/policy_baseline_bent/checkpoints/best.pt",  # the four models of the presentation
+                    "puma=policies/policy_puma_bent/checkpoints/best.pt",
+                    "puma_tuned=policies/sweep_sph_tuned/checkpoints/best.pt",
+                    "snmode=policies/policy_snmode_bent_a1/checkpoints/epoch_1000.pt"]
 
 
 # ----------------------------------------------------------------------------------------------------- poses

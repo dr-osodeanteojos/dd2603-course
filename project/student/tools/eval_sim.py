@@ -18,8 +18,8 @@ it, from datasets/eval_starts (make_starts.py), where demo_<k> is start #k: the 
 joint angles at once, the torso, right arm and container as in every demo, and the rod back in the left hand.
 
     rby1-sim                                          # in another terminal
-    python student/tools/eval_sim.py                  # baseline and puma (best_bent.pt), the 36 starts each
-    python student/tools/eval_sim.py --policy puma=policies/puma_policy/checkpoints/best_bent.pt
+    python student/tools/eval_sim.py                  # baseline, PUMA, PUMA tuned, sNMODE; the 36 starts each
+    python student/tools/eval_sim.py --policy puma=policies/policy_puma_bent/checkpoints/best.pt
     python student/tools/eval_sim.py --per-cell 8     # 72 starts (the 36 already run are kept)
     python student/tools/eval_sim.py --ids 17 42      # these starts
     python student/tools/eval_sim.py --report         # only the summary, from the runs done so far
@@ -268,7 +268,7 @@ def report(runs: dict, sim: list[dict], names: list[str], starts_file: dict, goa
 # ----------------------------------------------------------------------------------------------------- main
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--policy", action="append", help="name=checkpoint (repeatable; default: baseline and puma)")
+    parser.add_argument("--policy", action="append", help="name=checkpoint (repeatable; default: the four presented models)")
     parser.add_argument("--starts", type=Path, default=ec.STARTS)
     parser.add_argument("--per-cell", type=int, default=None,
                         help="the first N starts of each coarse cell (default: the 36 simulator starts, 4 per cell)")

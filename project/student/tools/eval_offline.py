@@ -19,12 +19,11 @@ time-aligned positions) between the rollout from the demo's start, up to its con
 The goal is the mean of the training demos' last poses (what puma_policy bends the demos to). The rollouts are the course's
 (rbylearn.learning.evaluation.rollout) run on all starts at once; the script checks they match the course's on a few starts.
 
-    python student/tools/eval_offline.py                                    # baseline and puma (best_bent.pt)
-    python student/tools/eval_offline.py --policy puma=policies/puma_policy/checkpoints/best_bent.pt \\
-                                         --policy euclid=policies/puma_euclid/checkpoints/best_bent.pt
+    python student/tools/eval_offline.py                                    # baseline, PUMA, PUMA tuned, sNMODE
+    python student/tools/eval_offline.py --policy puma=policies/policy_puma_bent/checkpoints/best.pt
 
 Writes to --out (default results/offline): summary.md, results.json, rollouts.csv, paths.npz (every 4th pose),
-heatmaps.png, convergence_time.png, dtw.png. Then: python student/tools/interactive_plot.py --results results/offline
+heatmaps.png, convergence_time.png, dtw.png.
 """
 from __future__ import annotations
 
@@ -90,8 +89,6 @@ class Batched:
             if self.snmode:  # its projected field, and V as the distance to the goal
                 x = self.policy.pose(torch.as_tensor(Z, dtype=torch.float32))
                 out = self.policy.output(x).detach()
-                if getattr(self.policy, "discrete_safeguard", False):
-                    out = self.policy.safeguard(x, out)
                 return out.cpu().numpy(), self.policy.V(x, self.policy.goal).cpu().numpy()
             if self.puma:
                 from puma_policy import project_to_manifold
@@ -310,7 +307,7 @@ def replot(out: Path):
 # ----------------------------------------------------------------------------------------------------- main
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--policy", action="append", help="name=checkpoint (repeatable; default: baseline and puma)")
+    parser.add_argument("--policy", action="append", help="name=checkpoint (repeatable; default: the four presented models)")
     parser.add_argument("--starts", type=Path, default=ec.STARTS)
     parser.add_argument("--duration", type=float, default=60.0, help="rollout length (s)")
     parser.add_argument("--out", type=Path, default=Path("results/offline"))

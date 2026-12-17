@@ -15,6 +15,7 @@ STARTS = ROOT / "student" / "starts.json"
 EVAL_DATASET = ROOT / "datasets" / "eval_starts"
 
 REGION_POS_M, REGION_ROT_DEG = 0.01, 5.0
+SIM_PER_CELL = 12  # simulator starts per coarse cell: 9 x 12 = 108
 STILL_SPEED_M_S, STILL_SPEED_DEG_S, STILL_S = 0.002, 0.5, 1.0
 
 DEFAULT_POLICIES = ["baseline=policies/policy_baseline_bent/checkpoints/best.pt",

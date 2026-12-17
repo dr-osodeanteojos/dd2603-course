@@ -11,7 +11,7 @@ import numpy as np
 from rbylearn.learning.data import load_dataset
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # student/tools
-from common.eval_common import DATASET, EVAL_DATASET, FEATURE, ROOT, STARTS, course_split, goal_of, rotations_deg, workspace
+from common.eval_common import DATASET, EVAL_DATASET, FEATURE, ROOT, SIM_PER_CELL, STARTS, course_split, goal_of, rotations_deg, workspace
 from common.robot_scene import FEATURES, RobotScene
 
 DISTANCE_CM = [0, 10, 20, 40, 60, 100]
@@ -86,7 +86,7 @@ def write_dataset(data: dict, out: Path = EVAL_DATASET) -> None:
                 **{k: s[k] for k in ("id", "anchor_demo", "distance_m", "rotation_deg", "cell_label", "sim",
                                      "sim_cell_label", "sim_rank")}}
         (folder / "meta.json").write_text(json.dumps(meta, indent=2))
-    sim = [s["id"] for s in sorted(data["starts"], key=lambda s: (s["sim_cell"], s["sim_rank"])) if s["sim"]]
+    sim = [s["id"] for s in sorted(data["starts"], key=lambda s: (s["sim_cell"], s["sim_rank"])) if s["sim_rank"] < SIM_PER_CELL]
     (out / "split.json").write_text(json.dumps({"training": [], "validation": sim}))
     print(f"Wrote {len(data['starts'])} starts to {out.relative_to(ROOT)} (demo_<k> = start #k; split.json validation: "
           f"the {len(sim)} simulator starts)")

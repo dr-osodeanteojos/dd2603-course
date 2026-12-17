@@ -14,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # student/tools
 from common import eval_common as ec
 
 OUT = ec.ROOT / "results" / "sim"
-DURATION_S, SPEED, PER_CELL = 25.0, 0.7, 12
+DURATION_S, SPEED, PER_CELL = 25.0, 0.7, ec.SIM_PER_CELL
 
 
 def select(starts: list[dict], per_cell: int, ids: list[int] | None) -> list[dict]:
